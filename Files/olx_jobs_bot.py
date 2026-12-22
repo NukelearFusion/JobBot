@@ -164,7 +164,9 @@ APP_STATUSES = {
     "rejected": "Отказ",
     "no_answer": "Нет ответа",
     "hidden": "Скрыто",  # «Не интересно» — в списке не показываем
+    "liked": "Интересно",  # свой список в меню
 }
+NOT_APPLIED = ("hidden", "liked")  # лежат в той же таблице, но это не отклики
 APP_ORDER = ["interview", "replied", "applied", "offer", "no_answer", "rejected"]  # порядок в списке
 REMIND_AFTER = 7 * 86400       # напомнить, если на отклик нет ответа неделю
 NOTE_MAX = 1000                # максимальная длина заметки
@@ -305,8 +307,12 @@ class Storage:
                 self.db.execute("ALTER TABLE chats ADD COLUMN it_base INTEGER NOT NULL DEFAULT 1")
                 self._split_it()
             # отклики на IT-вакансии — отдельный список (kind='junior')
-            if "kind" not in [r[1] for r in self.db.execute("PRAGMA table_info(applications)")]:
+            cols = [r[1] for r in self.db.execute("PRAGMA table_info(applications)")]
+            if "kind" not in cols:
                 self.db.execute("ALTER TABLE applications ADD COLUMN kind TEXT NOT NULL DEFAULT 'main'")
+            # «Интересно»: вакансия целиком, JSON — text, entities, rows (кнопки «Описание» и «Открыть»)
+            if "card" not in cols:
+                self.db.execute("ALTER TABLE applications ADD COLUMN card TEXT NOT NULL DEFAULT ''")
             self.db.commit()
 
     def _split_it(self):
@@ -453,15 +459,15 @@ class Storage:
             ).fetchone()
         return dict(row) if row else None
 
-    def add_app(self, chat_id, offer_id, title, url, status="applied", kind="main"):
+    def add_app(self, chat_id, offer_id, title, url, status="applied", kind="main", card=""):
         now = time.time()
         with self.lock:
             self.db.execute(
-                "INSERT INTO applications (chat_id, offer_id, title, url, status, created_ts, updated_ts, kind) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (chat_id, offer_id) DO UPDATE SET "
+                "INSERT INTO applications (chat_id, offer_id, title, url, status, created_ts, updated_ts, kind, card) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (chat_id, offer_id) DO UPDATE SET "
                 "status=excluded.status, created_ts=excluded.created_ts, updated_ts=excluded.updated_ts, "
-                "reminded_ts=0, kind=excluded.kind",
-                (chat_id, offer_id, title, url, status, now, now, kind),
+                "reminded_ts=0, kind=excluded.kind, card=excluded.card",
+                (chat_id, offer_id, title, url, status, now, now, kind, card),
             )
             self.db.commit()
 
@@ -482,13 +488,23 @@ class Storage:
     def list_apps(self, chat_id, offset, limit, kind="all"):
         """kind='all' — все отклики, 'junior' — только IT (рассылка и «Джун»)."""
         order = "CASE status " + " ".join(f"WHEN '{s}' THEN {i}" for i, s in enumerate(APP_ORDER)) + " END"
-        where = "chat_id=? AND status!='hidden'" + (" AND kind=?" if kind != "all" else "")
+        where = f"chat_id=? AND status NOT IN {NOT_APPLIED}" + (" AND kind=?" if kind != "all" else "")
         args = (chat_id,) + ((kind,) if kind != "all" else ())
         with self.lock:
             total = self.db.execute(f"SELECT COUNT(*) FROM applications WHERE {where}", args).fetchone()[0]
             rows = self.db.execute(
                 f"SELECT * FROM applications WHERE {where} ORDER BY {order}, updated_ts DESC LIMIT ? OFFSET ?",
                 args + (limit, offset),
+            ).fetchall()
+        return total, [dict(r) for r in rows]
+
+    def list_likes(self, chat_id, offset, limit):
+        where = "chat_id=? AND status='liked'"
+        with self.lock:
+            total = self.db.execute(f"SELECT COUNT(*) FROM applications WHERE {where}", (chat_id,)).fetchone()[0]
+            rows = self.db.execute(
+                f"SELECT * FROM applications WHERE {where} ORDER BY created_ts DESC LIMIT ? OFFSET ?",
+                (chat_id, limit, offset),
             ).fetchall()
         return total, [dict(r) for r in rows]
 
@@ -586,7 +602,9 @@ class Storage:
 
     def cleanup(self, days=30):
         with self.lock:
-            self.db.execute("DELETE FROM descriptions WHERE ts < ?", (time.time() - days * 86400,))
+            # описания из «Интересно» храним: у OLX второй раз их взять неоткуда
+            self.db.execute("DELETE FROM descriptions WHERE ts < ? AND offer_id NOT IN "
+                            "(SELECT offer_id FROM applications WHERE status='liked')", (time.time() - days * 86400,))
             self.db.execute("DELETE FROM explains WHERE ts < ?", (time.time() - days * 86400,))
             self.db.execute("DELETE FROM desc_views WHERE ts < ?", (time.time() - days * 86400,))
             self.db.execute("DELETE FROM seen WHERE ts < ?", (time.time() - days * 86400,))
@@ -1544,7 +1562,8 @@ def offer_keyboard(offer, site):
             {"text": "Объяснение", "callback_data": f"expl:{offer['id']}"}]
     keyboard = [
         [{"text": f"Открыть на {site}", "url": offer["url"]}],
-        [{"text": "Откликнулся", "callback_data": f"app:add:{offer['id']}"},
+        [{"text": "Откликнулся", "callback_data": f"app:add:{offer['id']}"}],
+        [{"text": "Интересно", "callback_data": f"app:like:{offer['id']}"},
          {"text": "Не интересно", "callback_data": f"app:hide:{offer['id']}"}],
     ]
     # у Pracuj и сайтов «Джун» описание загрузится при нажатии
@@ -1623,6 +1642,7 @@ def settings_keyboard(chat):
         [{"text": f"{'Пауза' if chat['it_active'] else 'Запуск'} (IT)", "callback_data": "ittoggle"}],
         [{"text": f"{'Пауза' if chat['active'] else 'Запуск'} (другая работа)", "callback_data": "toggle"}],
         [{"text": "Свежие вакансии", "callback_data": "search"}, {"text": "Джун", "callback_data": "junior"}],
+        [{"text": "Интересно", "callback_data": "likes:0"}],
         [{"text": "Настройки", "callback_data": "set"}, {"text": "Мои отклики", "callback_data": "myapps"}],
         [{"text": "История", "callback_data": "hist:0"}, {"text": "Очистить чат", "callback_data": "clear"}],
     ]
@@ -1825,6 +1845,12 @@ def offer_from_message(msg):
     return title.strip() or "Без названия", url
 
 
+def open_rows(msg):
+    """Ряды кнопок вакансии без трекера: «Описание / Объяснение» и «Открыть»."""
+    rows = (msg.get("reply_markup") or {}).get("inline_keyboard") or []
+    return [row for row in rows if not any(b.get("callback_data", "").startswith("app:") for b in row)]
+
+
 def title_from_url(url):
     """Название для /add без названия: из адреса объявления OLX или Pracuj, иначе — домен."""
     m = re.search(r"/oferta/(?:praca/)?([^/?#]+?)-CID\d", url) or re.search(r"pracuj\.pl/praca/([^/?#,]+),oferta,", url)
@@ -1833,9 +1859,9 @@ def title_from_url(url):
     return urllib.parse.urlsplit(url).netloc or url
 
 
-def tracked_keyboard(offer_id, url, open_rows=None):
-    """Кнопки под вакансией, которая уже в трекере (open_rows — ряды «Описание / Открыть»)."""
-    return (open_rows or [[{"text": f"Открыть на {site_name(url)}", "url": url}]]) + [
+def tracked_keyboard(offer_id, url, rows=None):
+    """Кнопки под вакансией, которая уже в трекере (rows — из open_rows)."""
+    return (rows or [[{"text": f"Открыть на {site_name(url)}", "url": url}]]) + [
         [{"text": "✅ В откликах", "callback_data": f"app:o:{offer_id}"}],
     ]
 
@@ -1892,7 +1918,7 @@ def app_card(app, page, footer=""):
         lines.append(f"\n<i>{html.escape(app['note'])}</i>")
     kb, row = [], []
     for s, label in APP_STATUSES.items():
-        if s == "hidden":
+        if s in NOT_APPLIED:
             continue
         text = f"✅ {label}" if s == app["status"] else label
         row.append({"text": text, "callback_data": f"app:s:{oid}:{s}:{page}"})
@@ -1907,6 +1933,42 @@ def app_card(app, page, footer=""):
     back = "‹ Отклики: джун" if str(page).endswith("j") else "‹ Отклики: все"
     kb.append([{"text": back, "callback_data": f"apps:{page}"}])
     return "\n".join(lines) + footer, kb
+
+
+# ---- список «Интересно» ----
+
+def likes_view(store, chat_id, page):
+    total, rows = store.list_likes(chat_id, page * HISTORY_PAGE, HISTORY_PAGE)
+    if not total:
+        return "<b>Интересно</b>\n\nПока пусто.", [BACK]
+    pages = (total + HISTORY_PAGE - 1) // HISTORY_PAGE
+    if not rows:  # страница опустела: с неё всё разобрали
+        return likes_view(store, chat_id, pages - 1)
+    lines = [f"<b>Интересно</b> · {total}" + (f" · стр. {page + 1}/{pages}" if pages > 1 else "") + "\n"]
+    kb = []
+    for i, a in enumerate(rows, start=page * HISTORY_PAGE + 1):
+        lines.append(f'{i}. <a href="{html.escape(a["url"])}">{html.escape(a["title"])}</a> · {fmt_date(a["created_ts"])}')
+        kb.append([{"text": f"{i}. {short(a['title'], 40)}", "callback_data": f"like:v:{a['offer_id']}:{page}"}])
+    nav = []
+    if page > 0:
+        nav.append({"text": "‹ Новее", "callback_data": f"likes:{page - 1}"})
+    if page < pages - 1:
+        nav.append({"text": "Старее ›", "callback_data": f"likes:{page + 1}"})
+    return "\n".join(lines), kb + ([nav] if nav else []) + [BACK]
+
+
+def like_card(app, page):
+    """Сохранённая вакансия в том виде, в каком пришла (для Bot.show_original)."""
+    card, oid = json.loads(app["card"]), app["offer_id"]
+    return {
+        "text": card["text"],
+        "entities": card["entities"],
+        "reply_markup": {"inline_keyboard": card["rows"] + [
+            [{"text": "Откликнулся", "callback_data": f"like:add:{oid}:{page}"},
+             {"text": "Не интересно", "callback_data": f"like:hide:{oid}:{page}"}],
+            [{"text": "‹ Интересно", "callback_data": f"likes:{page}"}],
+        ]},
+    }
 
 
 RX_URL = re.compile(r"^https?://[^\s<>\"]+$")
@@ -2040,6 +2102,9 @@ class Bot:
 
         if data.startswith(("app", "rem:")):
             self.on_tracker(cq, chat_id, message_id, data, answer)
+            return
+        if data.startswith("like"):
+            self.on_likes(chat_id, message_id, data, answer)
             return
         # перевод, Gemini и загрузка с Pracuj идут секундами — не держим остальные кнопки
         if data.startswith("desc:"):
@@ -2242,18 +2307,22 @@ class Bot:
             self.store.save_desc(offer["id"], text)
         return self.say(chat_id, *format_offer(offer))
 
+    def show_original(self, chat_id, message_id, original):
+        """Показывает в сообщении сохранённую вакансию: text, entities, reply_markup."""
+        self.tg.call(
+            "editMessageText", chat_id=chat_id, message_id=message_id,
+            text=original["text"], entities=original.get("entities"),
+            link_preview_options={"is_disabled": True},
+            reply_markup=original.get("reply_markup"),
+        )
+
     def on_description(self, msg, chat_id, message_id, arg, answer):
         if arg == "back":  # «Прочитал» — возвращаем вакансию как была
             original = self.store.pop_view(chat_id, message_id)
             if not original:
                 return answer("Исходный вид не сохранился")
             answer()
-            self.tg.call(
-                "editMessageText", chat_id=chat_id, message_id=message_id,
-                text=original["text"], entities=original.get("entities"),
-                link_preview_options={"is_disabled": True},
-                reply_markup=original.get("reply_markup"),
-            )
+            self.show_original(chat_id, message_id, original)
             return
 
         oid = int(arg)
@@ -2362,7 +2431,7 @@ class Bot:
     def on_tracker(self, cq, chat_id, message_id, data, answer):
         """Кнопки трекера:
         apps:<стр>                      — список (стр. «3» — все, «3j» — джун)
-        app:add:<id> / app:hide:<id>    — под вакансией: «Откликнулся» / «Не интересно»
+        app:add|like|hide:<id>          — под вакансией: «Откликнулся» / «Интересно» / «Не интересно»
         app:o:<id>                      — открыть карточку новым сообщением
         app:v|n|d|D:<id>:<стр>          — карточка / заметка / удалить? / удалить
         app:s:<id>:<статус>:<стр>       — сменить статус
@@ -2385,7 +2454,7 @@ class Bot:
 
         if action == "add":
             title, url = offer_from_message(cq.get("message") or {})
-            if app and app["status"] != "hidden":
+            if app and app["status"] not in NOT_APPLIED:
                 answer("Уже в откликах")
             else:
                 kind = "junior" if oid in self.store.junior_ids(chat_id) else "main"
@@ -2393,11 +2462,28 @@ class Bot:
                 answer("Добавлено в отклики")
             if not self.tg.call("deleteMessage", chat_id=chat_id, message_id=message_id):
                 # старше 48 ч удалить нельзя — оставляем вакансию с отметкой
-                rows = ((cq.get("message") or {}).get("reply_markup") or {}).get("inline_keyboard") or []
-                self.tg.edit_markup(chat_id, message_id, tracked_keyboard(oid, url, rows[:-1]))
+                self.tg.edit_markup(chat_id, message_id,
+                                    tracked_keyboard(oid, url, open_rows(cq.get("message") or {})))
+            return
+        if action == "like":
+            if app and app["status"] not in NOT_APPLIED:
+                return answer("Вакансия в откликах")
+            msg = cq.get("message") or {}
+            title, url = offer_from_message(msg)
+            kind = "junior" if oid in self.store.junior_ids(chat_id) else "main"
+            card = {"text": msg.get("text") or title, "entities": msg.get("entities"), "rows": open_rows(msg)}
+            self.store.add_app(chat_id, oid, title, url, status="liked", kind=kind,
+                               card=json.dumps(card, ensure_ascii=False))
+            if not self.tg.call("deleteMessage", chat_id=chat_id, message_id=message_id):
+                # старше 48 ч удалить нельзя — ставим на кнопке галочку
+                rows = (msg.get("reply_markup") or {}).get("inline_keyboard") or []
+                self.tg.edit_markup(chat_id, message_id, [
+                    [{**b, "text": mark(True, "Интересно")} if b.get("callback_data") == data else b for b in row]
+                    for row in rows])
+            answer("Сохранено")
             return
         if action == "hide":
-            if app and app["status"] != "hidden":
+            if app and app["status"] not in NOT_APPLIED:
                 return answer("Вакансия в откликах")
             title, url = offer_from_message(cq.get("message") or {})
             kind = "junior" if oid in self.store.junior_ids(chat_id) else "main"
@@ -2409,7 +2495,7 @@ class Bot:
                 answer("Скрыто")
             return
 
-        if not app or app["status"] == "hidden":
+        if not app or app["status"] in NOT_APPLIED:
             answer("Вакансии уже нет в откликах")
             if action != "o":
                 self.tg.edit(chat_id, message_id, *apps_view(self.store, chat_id, *parse_tok(page)))
@@ -2424,7 +2510,7 @@ class Bot:
             self.tg.edit(chat_id, message_id, *app_card(app, page))
         elif action == "s":
             status = rest[0]
-            if status in APP_STATUSES and status != "hidden" and status != app["status"]:
+            if status in APP_STATUSES and status not in NOT_APPLIED and status != app["status"]:
                 self.store.set_app(chat_id, oid, status=status, updated_ts=time.time(), reminded_ts=0)
                 app = self.store.get_app(chat_id, oid)
                 answer(f"Статус: {APP_STATUSES[status]}")
@@ -2450,9 +2536,37 @@ class Bot:
         else:
             answer()
 
+    # ---- список «Интересно» ----
+    def on_likes(self, chat_id, message_id, data, answer):
+        """Кнопки списка «Интересно»:
+        likes:<стр>               — список
+        like:v:<id>:<стр>         — вакансия целиком
+        like:add|hide:<id>:<стр>  — «Откликнулся» / «Не интересно», и обратно в список
+        """
+        self.awaiting.pop(chat_id, None)
+        parts, note = data.split(":"), None
+        page = max(0, int(parts[-1]))
+        if parts[0] == "like":
+            action, oid = parts[1], int(parts[2])
+            app = self.store.get_app(chat_id, oid)
+            if not app or app["status"] != "liked":
+                note = "Вакансии уже нет в списке"
+            elif action == "v":
+                answer()
+                self.store.pop_view(chat_id, message_id)  # вид прошлой вакансии из этого же сообщения
+                self.show_original(chat_id, message_id, like_card(app, page))
+                return
+            else:
+                now = time.time()
+                self.store.set_app(chat_id, oid, status="applied" if action == "add" else "hidden",
+                                   created_ts=now, updated_ts=now)
+                note = "Добавлено в отклики" if action == "add" else "Скрыто"
+        answer(note)
+        self.tg.edit(chat_id, message_id, *likes_view(self.store, chat_id, page))
+
     def on_reminder(self, chat_id, message_id, action, oid, answer):
         app = self.store.get_app(chat_id, oid)
-        if not app or app["status"] == "hidden":
+        if not app or app["status"] in NOT_APPLIED:
             answer("Вакансии уже нет в откликах")
             self.tg.edit(chat_id, message_id, "Вакансия удалена из откликов.")
             return
