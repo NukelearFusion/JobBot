@@ -1,0 +1,2849 @@
+#!/usr/bin/env python3
+"""
+Вакансии с olx.pl, pracuj.pl и ещё пяти сайтов -> Telegram бот.
+
+Следит за новыми вакансиями (Варшава, Познань, Вроцлав, Краков) и присылает их в чат.
+Только стандартная библиотека Python 3.9+, ничего ставить не нужно.
+
+Запуск:
+    1. Создайте бота у @BotFather и получите токен.
+    2. Впишите в файл .env рядом со скриптом токен и свой Telegram ID:
+       BOT_TOKEN=123456:AA...
+       ALLOWED_USERS=123456789
+    3. python3 olx_jobs_bot.py
+"""
+
+import gzip
+import html
+import http.client
+import json
+import logging
+import os
+import re
+import sqlite3
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zlib
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+
+# --------------------------------------------------------------------------
+# Настройки
+# --------------------------------------------------------------------------
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def load_env(path):
+    """Простейший парсер .env: KEY=VALUE, строки с # пропускаются."""
+    if not os.path.exists(path):
+        return
+    with open(path, encoding="utf-8-sig") as f:  # -sig: Блокнот может добавить BOM
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+
+
+load_env(os.path.join(BASE_DIR, ".env"))
+
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+POLL_INTERVAL = max(60, int(os.environ.get("POLL_INTERVAL", "120")))  # сек между проверками сайтов
+MAX_PER_CYCLE = int(os.environ.get("MAX_PER_CYCLE", "25"))         # макс. объявлений в чат за проверку
+DB_PATH = os.environ.get("DB_PATH", os.path.join(BASE_DIR, "olx_bot.db"))
+# Через запятую — Telegram ID пользователей, которым разрешено управлять ботом. Пусто = никому.
+ALLOWED_USERS = {u.strip() for u in os.environ.get("ALLOWED_USERS", "").split(",") if u.strip()}
+# Модель для кнопки «Объяснение»
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+# Окно «Gemini»: у каждого чата свои. Поле в базе -> (название, максимальная длина)
+AI_FIELDS = {"gemini_key": ("Ключ API", 200), "about_me": ("О себе", 1000), "ai_prompt": ("Промпт", 3000)}
+NO_ACCESS = "это личный бот"
+
+TG_HOST = "api.telegram.org"
+# Обычная страница поиска OLX: https://www.olx.pl/<раздел>/<город>/q-<слова>/
+OLX_PAGE = "https://www.olx.pl/{path}/?search%5Border%5D=created_at%3Adesc"
+OLX_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/131.0 Safari/537.36",
+    "Accept": "text/html",
+    "Accept-Encoding": "gzip",
+    "Accept-Language": "pl-PL,pl;q=0.9",
+}
+
+PRACUJ_ID_BASE = 10 ** 12  # id вакансий Pracuj = это число + id на сайте (чтобы не совпасть с OLX)
+
+# Ключ = адрес города на OLX (olx.pl/praca/<ключ>/) и на Pracuj (pracuj.pl/praca/<ключ>;wp)
+CITIES = {
+    "warszawa": {"name": "Варшава", "city_id": 17871, "pl": "Warszawa", "en": "Warsaw"},
+    "poznan": {"name": "Познань", "city_id": 13983, "pl": "Poznań", "en": "Poznan"},
+    "wroclaw": {"name": "Вроцлав", "city_id": 19701, "pl": "Wrocław", "en": "Wroclaw"},
+    "krakow": {"name": "Краков", "city_id": 8959, "pl": "Kraków", "en": "Krakow"},
+}
+
+# Сайты, с которых берём вакансии (порядок = порядок кнопок в окнах «Сайты» и «Настройки (IT)»)
+SOURCES = {
+    "olx": "OLX", "pracuj": "Pracuj.pl", "rocketjobs": "RocketJobs", "justjoin": "JustJoin",
+    "nofluff": "NoFluffJobs", "bulldog": "Bulldogjob", "protocol": "theprotocol",
+}
+# Рассылка «другая работа» берёт только эти, на остальных одно IT
+MAIN_SITES = ["olx", "pracuj", "rocketjobs"]
+
+# IT ищем отдельно от другой работы: разделы сайтов
+OLX_IT = "praca/informatyka"
+OLX_IT_IDS = {56, *range(1716, 1724)}  # id этого раздела и его подразделов
+PRACUJ_IT = "5015,5016"                # IT - Administracja, IT - Rozwój oprogramowania
+
+# Ключ -> (название в боте, [раздел OLX в адресе страницы])
+CATEGORIES = {
+    "fizyczna": ("Физическая работа", ["praca/prace-magazynowe", "praca/produkcja"]),
+    "ecommerce": ("E-commerce", ["praca/e-commerce-handel-internetowy"]),
+    "budownictwo": ("Стройка", ["praca/budowa-remonty"]),
+    "sprzedawca": ("Продавец", ["praca/sprzedaz", "praca/pracownik-sklepu"]),
+    "recepcja": ("Ресепшн", ["praca/administracja-biurowa/sekretariat-recepcja"]),  # Sekretariat, recepcja
+    "all": ("Все категории", ["praca"]),                                   # весь раздел Praca, кроме IT
+}
+CATEGORY_ORDER = ["fizyczna", "ecommerce", "budownictwo", "sprzedawca", "recepcja", "all"]
+# Те же категории на Pracuj.pl: id категорий сайта через запятую
+PRACUJ_CATEGORIES = {
+    "fizyczna": "5022",            # Praca fizyczna (магазин, производство и др.)
+    "ecommerce": "5013004",        # Sprzedaż / e-Commerce
+    "budownictwo": "5005,5022003",  # Budownictwo, Pracownicy budowlani
+    "sprzedawca": "5028,5021006",  # Sprzedaż, Sprzedawcy
+    "recepcja": "5001001",         # Sekretariat / Recepcja
+    "all": ",".join(str(i) for i in range(5001, 5038) if i not in (5015, 5016, 5029, 5030)),  # все, кроме IT
+}
+# Те же категории на RocketJobs (IT там нет — он на JustJoin), "" — все вакансии в городе
+ROCKET_MAIN = {
+    "fizyczna": ["praca-fizyczna", "produkcja"],
+    "budownictwo": ["budownictwo"],
+    "sprzedawca": ["praca-w-sklepie", "sales"],
+    "recepcja": ["praca-biurowa"],
+    "all": [""],
+}
+
+# Окно «Уровень»: ничего не выбрано — любой
+LEVELS = {"none": "Без опыта / стажировка", "junior": "Junior", "middle": "Middle", "senior": "Senior"}
+# Как уровни называются на сайтах (у Pracuj — первое слово названия) -> наш уровень
+SITE_LEVELS = {
+    "intern": "none", "trainee": "none", "praktykant": "none", "pracownik": "none",  # pracownik fizyczny
+    "assistant": "junior", "asystent": "junior", "junior": "junior", "młodszy": "junior",
+    "mid": "middle", "medium": "middle", "specjalista": "middle",
+    "senior": "senior", "starszy": "senior", "expert": "senior", "ekspert": "senior", "lead": "senior",
+    "manager": "senior", "head": "senior", "c_level": "senior", "kierownik": "senior", "menedżer": "senior",
+    "dyrektor": "senior", "prezes": "senior",
+}
+# Наш уровень -> значения фильтра в адресе поиска сайта
+LEVEL_QUERY = {
+    "pracuj": {"none": "1,2", "junior": "3,17", "middle": "4", "senior": "18,19,5,20,6,21"},
+    "justjoin": {"none": "junior", "junior": "junior", "middle": "mid", "senior": "senior"},  # стажировки там — junior
+    "rocketjobs": {"none": "intern", "junior": "junior", "middle": "mid", "senior": "senior,manager"},
+    "nofluff": {"none": "trainee", "junior": "junior", "middle": "mid", "senior": "senior,lead,expert"},
+    "bulldog": {"none": "intern", "junior": "junior", "middle": "medium", "senior": "senior,lead"},
+    "protocol": {"none": "trainee", "junior": "assistant,junior", "middle": "mid",
+                 "senior": "senior,expert,lead,manager"},
+}
+
+HISTORY_PAGE = 10              # вакансий на одной странице «Истории»
+SEARCH_COUNT = 5               # сколько свежих вакансий показывает поиск
+SEARCH_PAGES = 3               # сколько страниц OLX просматривает поиск
+BURST_PAUSE = 0.3              # сек между сообщениями поиска: пачку из 5 Telegram пропускает и без секунды
+MSG_DELETE_WINDOW = 47 * 3600  # Telegram удаляет сообщения не старше 48 ч
+
+# Трекер откликов: статус -> подпись (порядок = порядок кнопок в карточке)
+APP_STATUSES = {
+    "applied": "Отклик",
+    "replied": "Ответили",
+    "interview": "Собеседование",
+    "offer": "Оффер",
+    "rejected": "Отказ",
+    "no_answer": "Нет ответа",
+    "hidden": "Скрыто",  # «Не интересно» — в списке не показываем
+}
+APP_ORDER = ["interview", "replied", "applied", "offer", "no_answer", "rejected"]  # порядок в списке
+REMIND_AFTER = 7 * 86400       # напомнить, если на отклик нет ответа неделю
+NOTE_MAX = 1000                # максимальная длина заметки
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+log = logging.getLogger("olx-bot")
+
+
+# --------------------------------------------------------------------------
+# База данных
+# --------------------------------------------------------------------------
+
+class Storage:
+    def __init__(self, path):
+        self.lock = threading.Lock()
+        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
+        # WAL: запись не ждёт диск при каждом нажатии кнопки
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=NORMAL")
+        with self.lock:
+            self.db.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS chats (
+                    chat_id      INTEGER PRIMARY KEY,
+                    city         TEXT    NOT NULL DEFAULT 'poznan',
+                    categories   TEXT    NOT NULL DEFAULT '["all"]',
+                    phone_only   INTEGER NOT NULL DEFAULT 0,
+                    active       INTEGER NOT NULL DEFAULT 0,
+                    since_ts     REAL    NOT NULL DEFAULT 0,
+                    needs_base   INTEGER NOT NULL DEFAULT 1,
+                    sent_total   INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS seen (
+                    chat_id  INTEGER NOT NULL,
+                    offer_id INTEGER NOT NULL,
+                    ts       REAL    NOT NULL,
+                    PRIMARY KEY (chat_id, offer_id)
+                );
+                -- то же для рассылки IT: у неё свои настройки и свой старт
+                CREATE TABLE IF NOT EXISTS it_seen (
+                    chat_id  INTEGER NOT NULL,
+                    offer_id INTEGER NOT NULL,
+                    ts       REAL    NOT NULL,
+                    PRIMARY KEY (chat_id, offer_id)
+                );
+                -- вакансии, которые бот прислал сам (для кнопки «История»)
+                CREATE TABLE IF NOT EXISTS history (
+                    chat_id  INTEGER NOT NULL,
+                    offer_id INTEGER NOT NULL,
+                    title    TEXT    NOT NULL,
+                    url      TEXT    NOT NULL,
+                    ts       REAL    NOT NULL,
+                    PRIMARY KEY (chat_id, offer_id)
+                );
+                -- сообщения в чате, которые можно удалить кнопкой «Очистить»
+                CREATE TABLE IF NOT EXISTS msgs (
+                    chat_id    INTEGER NOT NULL,
+                    message_id INTEGER NOT NULL,
+                    ts         REAL    NOT NULL,
+                    PRIMARY KEY (chat_id, message_id)
+                );
+                -- IT-вакансии, присланные рассылкой или кнопкой «Джун» (не чистится: повторно не присылаем)
+                CREATE TABLE IF NOT EXISTS junior_sent (
+                    chat_id  INTEGER NOT NULL,
+                    offer_id INTEGER NOT NULL,
+                    ts       REAL    NOT NULL,
+                    PRIMARY KEY (chat_id, offer_id)
+                );
+                -- трекер откликов (cleanup() его не чистит)
+                CREATE TABLE IF NOT EXISTS applications (
+                    chat_id     INTEGER NOT NULL,
+                    offer_id    INTEGER NOT NULL,  -- id на OLX; добавленные через /add — отрицательные
+                    title       TEXT    NOT NULL,
+                    url         TEXT    NOT NULL,
+                    status      TEXT    NOT NULL DEFAULT 'applied',
+                    note        TEXT    NOT NULL DEFAULT '',
+                    created_ts  REAL    NOT NULL,
+                    updated_ts  REAL    NOT NULL,  -- когда последний раз меняли статус
+                    reminded_ts REAL    NOT NULL DEFAULT 0,
+                    PRIMARY KEY (chat_id, offer_id)
+                );
+                -- описания присланных вакансий и их перевод (кнопка «Описание»)
+                CREATE TABLE IF NOT EXISTS descriptions (
+                    offer_id INTEGER PRIMARY KEY,
+                    text     TEXT    NOT NULL,
+                    ru       TEXT,               -- перевод, заполняется при первом нажатии
+                    ts       REAL    NOT NULL
+                );
+                -- объяснения от Gemini: у каждого чата свои (свой промпт и «О себе»)
+                CREATE TABLE IF NOT EXISTS explains (
+                    chat_id  INTEGER NOT NULL,
+                    offer_id INTEGER NOT NULL,
+                    text     TEXT    NOT NULL,
+                    ts       REAL    NOT NULL,
+                    PRIMARY KEY (chat_id, offer_id)
+                );
+                -- исходный вид вакансии, пока на её месте показан перевод (для «Прочитал»)
+                CREATE TABLE IF NOT EXISTS desc_views (
+                    chat_id    INTEGER NOT NULL,
+                    message_id INTEGER NOT NULL,
+                    original   TEXT    NOT NULL,  -- JSON: text, entities, reply_markup
+                    ts         REAL    NOT NULL,
+                    PRIMARY KEY (chat_id, message_id)
+                );
+                """
+            )
+            # миграция: колонка фильтра требований появилась позже
+            cols = [r[1] for r in self.db.execute("PRAGMA table_info(chats)")]
+            if "block_reqs" not in cols:
+                self.db.execute("ALTER TABLE chats ADD COLUMN block_reqs TEXT NOT NULL DEFAULT '[]'")
+            if "sources" not in cols:
+                self.db.execute("ALTER TABLE chats ADD COLUMN sources TEXT NOT NULL DEFAULT '[\"olx\"]'")
+            # «Настройки (IT)»: только свой город (+ удалёнка) или вся Польша; платформы; уровни
+            if "junior_city" not in cols:
+                self.db.execute("ALTER TABLE chats ADD COLUMN junior_city INTEGER NOT NULL DEFAULT 1")
+            if "junior_sites" not in cols:
+                self.db.execute("ALTER TABLE chats ADD COLUMN junior_sites TEXT NOT NULL DEFAULT '%s'"
+                                % json.dumps(list(JUNIOR_SITES)))
+            if "junior_levels" not in cols:
+                self.db.execute("ALTER TABLE chats ADD COLUMN junior_levels TEXT NOT NULL DEFAULT '%s'"
+                                % json.dumps(["none", "junior"]))
+            # фильтры «Уровень» и «Только аналитики»
+            if "levels" not in cols:
+                self.db.execute("ALTER TABLE chats ADD COLUMN levels TEXT NOT NULL DEFAULT '[]'")
+            if "analyst" not in cols:
+                self.db.execute("ALTER TABLE chats ADD COLUMN analyst INTEGER NOT NULL DEFAULT 0")
+            for key in AI_FIELDS:
+                if key not in cols:
+                    self.db.execute(f"ALTER TABLE chats ADD COLUMN {key} TEXT NOT NULL DEFAULT ''")
+            if "it_active" not in cols:
+                self.db.execute("ALTER TABLE chats ADD COLUMN it_active INTEGER NOT NULL DEFAULT 0")
+                self.db.execute("ALTER TABLE chats ADD COLUMN it_since REAL NOT NULL DEFAULT 0")
+                self.db.execute("ALTER TABLE chats ADD COLUMN it_base INTEGER NOT NULL DEFAULT 1")
+                self._split_it()
+            # отклики на IT-вакансии — отдельный список (kind='junior')
+            if "kind" not in [r[1] for r in self.db.execute("PRAGMA table_info(applications)")]:
+                self.db.execute("ALTER TABLE applications ADD COLUMN kind TEXT NOT NULL DEFAULT 'main'")
+            self.db.commit()
+
+    def _split_it(self):
+        """Раньше IT было категорией общей рассылки. Кому оно приходило, тому включаем рассылку IT."""
+        for row in self.db.execute("SELECT * FROM chats").fetchall():
+            cats, sites = json.loads(row["categories"]), json.loads(row["sources"])
+            had_it = row["analyst"] or {"it", "all"} & set(cats)
+            cats = [c for c in cats if c in CATEGORIES]
+            sites = [s for s in sites if s in MAIN_SITES]
+            # с «Только аналитики» другая работа не приходила
+            active = row["active"] and not row["analyst"] and cats and sites
+            it_active = row["active"] and had_it and json.loads(row["junior_sites"])
+            self.db.execute(
+                "UPDATE chats SET categories=?, sources=?, active=?, it_active=?, it_since=? WHERE chat_id=?",
+                (json.dumps(cats), json.dumps(sites), int(bool(active)), int(bool(it_active)), time.time(),
+                 row["chat_id"]),
+            )
+
+    @staticmethod
+    def _chat(row):
+        chat = dict(row)
+        chat["categories"] = json.loads(chat["categories"])
+        chat["block_reqs"] = json.loads(chat["block_reqs"])
+        chat["levels"] = json.loads(chat["levels"])
+        chat["junior_levels"] = json.loads(chat["junior_levels"])
+        chat["sources"] = [s for s in json.loads(chat["sources"]) if s in MAIN_SITES]
+        chat["junior_sites"] = [s for s in json.loads(chat["junior_sites"]) if s in JUNIOR_SITES]
+        return chat
+
+    def get_chat(self, chat_id):
+        with self.lock:
+            row = self.db.execute("SELECT * FROM chats WHERE chat_id=?", (chat_id,)).fetchone()
+            if row is None:
+                self.db.execute("INSERT INTO chats (chat_id) VALUES (?)", (chat_id,))
+                self.db.commit()
+                row = self.db.execute("SELECT * FROM chats WHERE chat_id=?", (chat_id,)).fetchone()
+        return self._chat(row)
+
+    def update_chat(self, chat_id, reset_baseline=True, reset_it=False, **fields):
+        for key in ("categories", "block_reqs", "sources", "junior_sites", "levels", "junior_levels"):
+            if key in fields:
+                fields[key] = json.dumps(fields[key])
+        if reset_baseline:
+            # после смены настроек старые объявления не шлём
+            fields["needs_base"] = 1
+            fields["since_ts"] = time.time()
+        if reset_it:  # то же для рассылки IT
+            fields["it_base"] = 1
+            fields["it_since"] = time.time()
+        sets = ", ".join(f"{k}=?" for k in fields)
+        with self.lock:
+            self.db.execute(f"UPDATE chats SET {sets} WHERE chat_id=?", (*fields.values(), chat_id))
+            if fields.keys() & {"about_me", "ai_prompt", "block_reqs"}:  # старые объяснения уже не про это
+                self.db.execute("DELETE FROM explains WHERE chat_id=?", (chat_id,))
+            self.db.commit()
+
+    # it=True — рассылка IT, иначе «другая работа»
+    def active_chats(self, it=False):
+        with self.lock:
+            rows = self.db.execute(f"SELECT * FROM chats WHERE {'it_active' if it else 'active'}=1").fetchall()
+        return [self._chat(row) for row in rows]
+
+    def seen_ids(self, chat_id, it=False):
+        with self.lock:
+            rows = self.db.execute(f"SELECT offer_id FROM {'it_seen' if it else 'seen'} WHERE chat_id=?",
+                                   (chat_id,)).fetchall()
+        return {r[0] for r in rows}
+
+    def sent_ids(self, chat_id):
+        """Что уже присылали (любая рассылка, «Джун») или есть в трекере."""
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT offer_id FROM history WHERE chat_id=:chat UNION "
+                "SELECT offer_id FROM junior_sent WHERE chat_id=:chat UNION "
+                "SELECT offer_id FROM applications WHERE chat_id=:chat", {"chat": chat_id},
+            ).fetchall()
+        return {r[0] for r in rows}
+
+    def mark_seen(self, chat_id, offer_ids, it=False):
+        """Пока вакансия висит на сайте, раз в сутки обновляем ts: иначе cleanup() её забудет
+        и через месяц она придёт как новая."""
+        now = time.time()
+        with self.lock:
+            self.db.executemany(
+                f"INSERT INTO {'it_seen' if it else 'seen'} (chat_id, offer_id, ts) VALUES (?, ?, ?) "
+                "ON CONFLICT (chat_id, offer_id) DO UPDATE SET ts=excluded.ts WHERE excluded.ts - ts > 86400",
+                [(chat_id, oid, now) for oid in offer_ids],
+            )
+            self.db.commit()
+
+    def forget_seen(self, chat_id, offer_ids, it=False):
+        with self.lock:
+            self.db.executemany(f"DELETE FROM {'it_seen' if it else 'seen'} WHERE chat_id=? AND offer_id=?",
+                                [(chat_id, oid) for oid in offer_ids])
+            self.db.commit()
+
+    def add_sent(self, chat_id, n):
+        with self.lock:
+            self.db.execute("UPDATE chats SET sent_total = sent_total + ? WHERE chat_id=?", (n, chat_id))
+            self.db.commit()
+
+    def add_history(self, chat_id, offer):
+        with self.lock:
+            self.db.execute(
+                "INSERT OR REPLACE INTO history (chat_id, offer_id, title, url, ts) VALUES (?, ?, ?, ?, ?)",
+                (chat_id, offer["id"], offer.get("title") or "Без названия",
+                 offer.get("url") or "https://www.olx.pl/praca/", time.time()),
+            )
+            self.db.commit()
+
+    def get_history(self, chat_id, offset, limit):
+        with self.lock:
+            total = self.db.execute("SELECT COUNT(*) FROM history WHERE chat_id=?", (chat_id,)).fetchone()[0]
+            rows = self.db.execute(
+                "SELECT * FROM history WHERE chat_id=? ORDER BY ts DESC, rowid DESC LIMIT ? OFFSET ?",
+                (chat_id, limit, offset),
+            ).fetchall()
+        return total, [dict(r) for r in rows]
+
+    def add_msg(self, chat_id, message_id):
+        with self.lock:
+            self.db.execute(
+                "INSERT OR IGNORE INTO msgs (chat_id, message_id, ts) VALUES (?, ?, ?)",
+                (chat_id, message_id, time.time()),
+            )
+            self.db.commit()
+
+    def pop_msgs(self, chat_id):
+        """Забирает id сообщений, которые ещё можно удалить (Telegram даёт 48 ч)."""
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT message_id FROM msgs WHERE chat_id=? AND ts > ?",
+                (chat_id, time.time() - MSG_DELETE_WINDOW),
+            ).fetchall()
+            self.db.execute("DELETE FROM msgs WHERE chat_id=?", (chat_id,))
+            self.db.commit()
+        return [r[0] for r in rows]
+
+    # ---- трекер откликов ----
+    def get_app(self, chat_id, offer_id):
+        with self.lock:
+            row = self.db.execute(
+                "SELECT * FROM applications WHERE chat_id=? AND offer_id=?", (chat_id, offer_id)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def add_app(self, chat_id, offer_id, title, url, status="applied", kind="main"):
+        now = time.time()
+        with self.lock:
+            self.db.execute(
+                "INSERT INTO applications (chat_id, offer_id, title, url, status, created_ts, updated_ts, kind) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (chat_id, offer_id) DO UPDATE SET "
+                "status=excluded.status, created_ts=excluded.created_ts, updated_ts=excluded.updated_ts, "
+                "reminded_ts=0, kind=excluded.kind",
+                (chat_id, offer_id, title, url, status, now, now, kind),
+            )
+            self.db.commit()
+
+    def set_app(self, chat_id, offer_id, **fields):
+        sets = ", ".join(f"{k}=?" for k in fields)
+        with self.lock:
+            self.db.execute(
+                f"UPDATE applications SET {sets} WHERE chat_id=? AND offer_id=?",
+                (*fields.values(), chat_id, offer_id),
+            )
+            self.db.commit()
+
+    def delete_app(self, chat_id, offer_id):
+        with self.lock:
+            self.db.execute("DELETE FROM applications WHERE chat_id=? AND offer_id=?", (chat_id, offer_id))
+            self.db.commit()
+
+    def list_apps(self, chat_id, offset, limit, kind="all"):
+        """kind='all' — все отклики, 'junior' — только IT (рассылка и «Джун»)."""
+        order = "CASE status " + " ".join(f"WHEN '{s}' THEN {i}" for i, s in enumerate(APP_ORDER)) + " END"
+        where = "chat_id=? AND status!='hidden'" + (" AND kind=?" if kind != "all" else "")
+        args = (chat_id,) + ((kind,) if kind != "all" else ())
+        with self.lock:
+            total = self.db.execute(f"SELECT COUNT(*) FROM applications WHERE {where}", args).fetchone()[0]
+            rows = self.db.execute(
+                f"SELECT * FROM applications WHERE {where} ORDER BY {order}, updated_ts DESC LIMIT ? OFFSET ?",
+                args + (limit, offset),
+            ).fetchall()
+        return total, [dict(r) for r in rows]
+
+    def app_counts(self, chat_id, kind="all"):
+        where = "chat_id=?" + (" AND kind=?" if kind != "all" else "")
+        with self.lock:
+            rows = self.db.execute(
+                f"SELECT status, COUNT(*) FROM applications WHERE {where} GROUP BY status",
+                (chat_id,) + ((kind,) if kind != "all" else ()),
+            ).fetchall()
+        return {r[0]: r[1] for r in rows}
+
+    def junior_ids(self, chat_id):
+        with self.lock:
+            rows = self.db.execute("SELECT offer_id FROM junior_sent WHERE chat_id=?", (chat_id,)).fetchall()
+        return {r[0] for r in rows}
+
+    def add_junior(self, chat_id, offer_id):
+        with self.lock:
+            self.db.execute("INSERT OR IGNORE INTO junior_sent (chat_id, offer_id, ts) VALUES (?, ?, ?)",
+                            (chat_id, offer_id, time.time()))
+            self.db.commit()
+
+    def app_ids(self, chat_id):
+        """id вакансий из трекера (включая скрытые) — поиск их больше не показывает."""
+        with self.lock:
+            rows = self.db.execute("SELECT offer_id FROM applications WHERE chat_id=?", (chat_id,)).fetchall()
+        return {r[0] for r in rows}
+
+    def next_manual_id(self, chat_id):
+        with self.lock:
+            low = self.db.execute(
+                "SELECT MIN(offer_id) FROM applications WHERE chat_id=?", (chat_id,)
+            ).fetchone()[0]
+        return min(low or 0, 0) - 1
+
+    def due_reminders(self, cutoff):
+        """Отклики без ответа: статус «Отклик» не менялся и не напоминали с момента cutoff."""
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT * FROM applications WHERE status='applied' AND updated_ts < ? AND reminded_ts < ?",
+                (cutoff, cutoff),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    # ---- описания вакансий ----
+    def save_desc(self, offer_id, text):
+        with self.lock:
+            self.db.execute(
+                "INSERT OR IGNORE INTO descriptions (offer_id, text, ts) VALUES (?, ?, ?)",
+                (offer_id, text, time.time()),
+            )
+            self.db.commit()
+
+    def get_desc(self, offer_id):
+        with self.lock:
+            row = self.db.execute("SELECT * FROM descriptions WHERE offer_id=?", (offer_id,)).fetchone()
+        return dict(row) if row else None
+
+    def set_desc_ru(self, offer_id, ru):
+        with self.lock:
+            self.db.execute("UPDATE descriptions SET ru=? WHERE offer_id=?", (ru, offer_id))
+            self.db.commit()
+
+    def get_explain(self, chat_id, offer_id):
+        with self.lock:
+            row = self.db.execute(
+                "SELECT text FROM explains WHERE chat_id=? AND offer_id=?", (chat_id, offer_id)
+            ).fetchone()
+        return row[0] if row else None
+
+    def save_explain(self, chat_id, offer_id, text):
+        with self.lock:
+            self.db.execute("INSERT OR REPLACE INTO explains (chat_id, offer_id, text, ts) VALUES (?, ?, ?, ?)",
+                            (chat_id, offer_id, text, time.time()))
+            self.db.commit()
+
+    def save_view(self, chat_id, message_id, original):
+        with self.lock:
+            # INSERT OR IGNORE: при повторном нажатии не затираем исходный вид
+            self.db.execute(
+                "INSERT OR IGNORE INTO desc_views (chat_id, message_id, original, ts) VALUES (?, ?, ?, ?)",
+                (chat_id, message_id, json.dumps(original, ensure_ascii=False), time.time()),
+            )
+            self.db.commit()
+
+    def pop_view(self, chat_id, message_id):
+        with self.lock:
+            row = self.db.execute(
+                "SELECT original FROM desc_views WHERE chat_id=? AND message_id=?", (chat_id, message_id)
+            ).fetchone()
+            self.db.execute("DELETE FROM desc_views WHERE chat_id=? AND message_id=?", (chat_id, message_id))
+            self.db.commit()
+        return json.loads(row[0]) if row else None
+
+    def cleanup(self, days=30):
+        with self.lock:
+            self.db.execute("DELETE FROM descriptions WHERE ts < ?", (time.time() - days * 86400,))
+            self.db.execute("DELETE FROM explains WHERE ts < ?", (time.time() - days * 86400,))
+            self.db.execute("DELETE FROM desc_views WHERE ts < ?", (time.time() - days * 86400,))
+            self.db.execute("DELETE FROM seen WHERE ts < ?", (time.time() - days * 86400,))
+            self.db.execute("DELETE FROM it_seen WHERE ts < ?", (time.time() - days * 86400,))
+            self.db.execute("DELETE FROM history WHERE ts < ?", (time.time() - days * 86400,))
+            self.db.execute("DELETE FROM msgs WHERE ts < ?", (time.time() - MSG_DELETE_WINDOW,))
+            self.db.commit()
+
+
+# --------------------------------------------------------------------------
+# Telegram API
+# --------------------------------------------------------------------------
+
+class Telegram:
+    def __init__(self, token):
+        self.token = token
+        self.errors = threading.local()  # у каждого потока своя последняя ошибка
+        # Открытые соединения, общие для всех потоков. Новое HTTPS-соединение стоит
+        # от 0,2 до 10 с (на плохой сети теряются пакеты при подключении), готовое — ~50 мс.
+        # Берём последнее вернувшееся (LIFO): оно самое «тёплое».
+        self.pool = []
+        self.pool_lock = threading.Lock()
+
+    @property
+    def last_error(self):
+        """(код, описание) последней ошибки Telegram в этом потоке; None — ошибки не было или нет связи."""
+        return getattr(self.errors, "last", None)
+
+    def _take(self, timeout):
+        with self.pool_lock:
+            conn = self.pool.pop() if self.pool else None
+        if conn is None:
+            conn = http.client.HTTPSConnection(TG_HOST, timeout=timeout)
+        conn.timeout = timeout
+        if conn.sock:
+            try:
+                conn.sock.settimeout(timeout)
+            except OSError:  # сокет уже закрыт — при запросе откроется новый
+                conn.close()
+        return conn
+
+    def _give(self, conn):
+        with self.pool_lock:
+            self.pool.append(conn)
+
+    def _drop_idle(self):
+        """После сбоя закрываем и остальные простаивающие соединения: после сна компьютера
+        или смены сети они тоже мертвы, и на них ушли бы все попытки."""
+        with self.pool_lock:
+            idle, self.pool = self.pool, []
+        for conn in idle:
+            conn.close()
+
+    def call(self, method, http_timeout=40, **params):
+        path = f"/bot{self.token}/{method}"
+        data = json.dumps({k: v for k, v in params.items() if v is not None}).encode()
+        self.errors.last = None
+        for attempt in range(3):
+            conn = self._take(http_timeout)
+            try:
+                conn.request("POST", path, body=data, headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                raw = resp.read()
+            except (http.client.HTTPException, OSError) as e:
+                # сервер мог закрыть простаивающее соединение — сразу пробуем заново
+                conn.close()
+                self._drop_idle()
+                log.warning("Telegram %s сеть: %s (попытка %d)", method, e, attempt + 1)
+                if attempt:
+                    time.sleep(3)
+                continue
+            self._give(conn)
+            try:
+                body = json.loads(raw.decode())
+            except ValueError:
+                body = {}
+            if resp.status == 200:
+                return body.get("result")
+            if resp.status == 429:
+                wait = body.get("parameters", {}).get("retry_after", 5)
+                log.warning("Telegram 429, жду %s с", wait)
+                time.sleep(wait + 1)
+                continue
+            desc = body.get("description", "")
+            if "message is not modified" in desc:
+                return None
+            log.error("Telegram %s ошибка %s: %s", method, resp.status, desc)
+            self.errors.last = (resp.status, desc)
+            return None
+        return None
+
+    def send(self, chat_id, text, keyboard=None, preview=False):
+        return self.call(
+            "sendMessage",
+            chat_id=chat_id,
+            text=text,
+            parse_mode="HTML",
+            link_preview_options={"is_disabled": not preview},
+            reply_markup={"inline_keyboard": keyboard} if keyboard else None,
+        )
+
+    def edit(self, chat_id, message_id, text, keyboard=None):
+        return self.call(
+            "editMessageText",
+            chat_id=chat_id,
+            message_id=message_id,
+            text=text,
+            parse_mode="HTML",
+            link_preview_options={"is_disabled": True},
+            reply_markup={"inline_keyboard": keyboard} if keyboard else None,
+        )
+
+    def edit_markup(self, chat_id, message_id, keyboard):
+        return self.call(
+            "editMessageReplyMarkup",
+            chat_id=chat_id,
+            message_id=message_id,
+            reply_markup={"inline_keyboard": keyboard},
+        )
+
+
+# --------------------------------------------------------------------------
+# OLX
+# --------------------------------------------------------------------------
+
+def fetch_html(url):
+    req = urllib.request.Request(url, headers=OLX_HEADERS)
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        body = resp.read()
+        if resp.headers.get("Content-Encoding") == "gzip":
+            body = gzip.decompress(body)
+    return body.decode("utf-8", "replace")
+
+
+def fetch_listing(path, city, page=1, words="", experience=""):
+    """Одна страница поиска: (объявления, всего страниц). Без города — вся Польша.
+
+    Сайт встраивает список объявлений в страницу как JSON
+    (window.__PRERENDERED_STATE__) — его и разбираем.
+    """
+    url = OLX_PAGE.format(path="/".join(p for p in (path, city, words and f"q-{words}") if p))
+    if experience:
+        url += f"&search%5Bfilter_enum_experience%5D%5B0%5D={experience}"
+    if page > 1:
+        url += f"&page={page}"
+    text = fetch_html(url)
+    marker = text.find("window.__PRERENDERED_STATE__")
+    if marker < 0:
+        raise ValueError("на странице нет списка объявлений (OLX поменял вёрстку?)")
+    raw, _ = json.JSONDecoder().raw_decode(text[text.index('"', marker):])
+    listing = json.loads(raw)["listing"]["listing"]
+    return listing["ads"], listing.get("totalPages") or 1
+
+
+# --------------------------------------------------------------------------
+# Pracuj.pl
+# --------------------------------------------------------------------------
+
+def pracuj_queries(url):
+    """Данные страницы Pracuj.pl: сайт встраивает их как JSON (__NEXT_DATA__)."""
+    text = fetch_html(url)
+    m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', text, re.S)
+    if not m:
+        raise ValueError("на странице нет данных (Pracuj поменял вёрстку?)")
+    return json.loads(m.group(1))["props"]["pageProps"]["dehydratedState"]["queries"]
+
+
+def pracuj_offer(group, city, remote_ok=False):
+    """Вакансия Pracuj в том же виде, что объявление OLX. None — если она не в этом городе.
+
+    Pracuj подмешивает удалёнку «по всей Польше» из других городов — её отсекаем,
+    как пригороды на OLX.
+    """
+    offers = group.get("offers") or []
+    if city is None:  # поиск по всей Польше — город не проверяем
+        off = offers[0] if offers else None
+        name = ""
+    else:
+        name = CITIES[city]["pl"]
+        off = next((o for o in offers if (o.get("displayWorkplace") or "").startswith(name)), None)
+        if not off and remote_ok and "Praca zdalna" in (group.get("workModes") or []):
+            off = offers[0] if offers else None
+    if not off or not off.get("partitionId"):
+        return None
+    return {
+        "id": PRACUJ_ID_BASE + off["partitionId"],
+        "source": "pracuj",
+        "title": group.get("jobTitle") or "Без названия",
+        "url": off.get("offerAbsoluteUri") or "https://www.pracuj.pl/",
+        "createdTime": group.get("initialPublicated"),  # lastPublicated — это «поднятие»
+        "company": group.get("companyName") or "",
+        "place": off.get("displayWorkplace") or name,
+        "salary_text": group.get("salaryDisplayText") or "",
+        "details": (group.get("typesOfContract") or []) + (group.get("workModes") or []),
+        "levels": site_levels(group.get("positionLevels"), group.get("jobTitle")),
+        # в выдаче только краткое описание — для фильтра требований этого хватает
+        "description": (group.get("aiSummary") or "") + "<br>" + (group.get("jobDescription") or ""),
+    }
+
+
+def pracuj_url(city, cc="", levels="", analyst=False, remote=False, page=1):
+    """Страница поиска: город (радиус 0 км; None — вся Польша), категории (cc), уровни (et), номер (pn).
+    Аналитики — поиск по словам внутри категории «Analiza biznesowa i systemowa»."""
+    path = "".join(f"/{p}" for p in (analyst and "analityk%20biznesowy;kw", city and f"{city};wp") if p)
+    url = f"https://www.pracuj.pl/praca{path}?rd=0"
+    if analyst:
+        cc = "5016001"
+        url += "&sc=0"  # по дате: поиск по словам сортирует по релевантности
+    for param, value in (("cc", cc), ("et", levels), ("wm", remote and "home-office"), ("pn", page > 1 and page)):
+        if value:
+            url += f"&{param}={value}"
+    return url
+
+
+def fetch_pracuj(cc, city, page=1, levels=""):
+    """Одна страница поиска Pracuj: (вакансии в городе, всего страниц)."""
+    url = pracuj_url(city, cc, levels, page=page)
+    data = next(q for q in pracuj_queries(url) if q["queryKey"][0] == "jobOffers")["state"]["data"]
+    groups = data.get("groupedOffers") or []
+    offers = [o for o in (pracuj_offer(g, city) for g in groups) if o]
+    pages = max(1, -(-(data.get("groupedOffersTotalCount") or 0) // 50))
+    return offers, pages
+
+
+def fetch_pracuj_description(url):
+    """Полное описание вакансии со страницы Pracuj: разделы с заголовками и пунктами."""
+    data = next(q["state"]["data"] for q in pracuj_queries(url)
+                if isinstance(q["state"].get("data"), dict) and "textSections" in q["state"]["data"])
+    titles = {}
+
+    def collect(sections):
+        for s in sections or []:
+            titles.setdefault(s.get("sectionType"), s.get("title"))
+            collect(s.get("subSections"))
+
+    collect(data.get("sections"))
+    parts = []
+    for s in data.get("textSections") or []:
+        # у части работодателей пункты уже начинаются с «•» или «-»
+        items = [x.strip().lstrip("•·-–* \t").strip() for x in s.get("textElements") or []]
+        items = [x for x in items if x]
+        if not items:
+            continue
+        title = titles.get(s.get("sectionType"))
+        lines = [f"• {x}" for x in items] if len(items) > 1 else items
+        parts.append("\n".join(([title] if title else []) + lines))
+    return "\n\n".join(parts)
+
+
+# --------------------------------------------------------------------------
+# IT (рассылка и кнопка «Джун»): вакансии выбранных уровней, город + удалёнка
+# --------------------------------------------------------------------------
+
+JUNIOR_COUNT = 5
+JUNIOR_SITES = SOURCES  # платформы в «Настройках (IT)» — все сайты
+JUNIOR_LEVELS = {**LEVELS, "none": "Стажёр"}  # уровни там же, ничего не выбрано — любой
+# Название сайта и база id (id = база + crc32 адреса вакансии, чтобы не пересекаться с OLX и Pracuj)
+BOARDS = {
+    "justjoin": ("JustJoin", 2 * 10 ** 12),
+    "rocketjobs": ("RocketJobs", 3 * 10 ** 12),
+    "nofluff": ("NoFluffJobs", 4 * 10 ** 12),
+    "bulldog": ("Bulldogjob", 5 * 10 ** 12),
+    "protocol": ("theprotocol", 6 * 10 ** 12),
+}
+SITE_DOMAINS = {
+    "pracuj.pl": "Pracuj", "justjoin.it": "JustJoin", "rocketjobs.pl": "RocketJobs",
+    "nofluffjobs.com": "NoFluffJobs", "bulldogjob.pl": "Bulldogjob", "theprotocol.it": "theprotocol",
+}
+# Уровень по названию вакансии: у OLX другого источника нет, у остальных — в дополнение к полю сайта
+RX_LEVELS = {
+    "none": re.compile(r"\bstaż|praktyk|\bintern(ship)?\b|trainee|bez doświadczenia", re.I),
+    "junior": re.compile(r"\bjunior|\bjr\b|\bmłodsz[yae]\b|\bentry\b", re.I),
+    "middle": re.compile(r"\bmid\b|\bmiddle\b|\bregular\b", re.I),
+    "senior": re.compile(r"\bsenior|\bsr\b|\bstarsz[ya]\b|\bekspert|\bexpert|\blead(er)?\b|\bmanager|\bmenedżer"
+                         r"|\bkierowni[kc]|\bdyrektor|\bhead\b", re.I),
+}
+# Аналитик в названии; слова из BIZ — точно бизнес-аналитика, из OTHER — другая (данные, риски, тесты…)
+RX_ANALYST = re.compile(r"anal[iy]|\bba\b", re.I)
+RX_ANALYST_BIZ = re.compile(r"business|biznes|\bba\b|systemow|\bsystems? analy|\bproduct\b|\bprodukt|proces", re.I)
+RX_ANALYST_OTHER = re.compile(
+    r"\bdata\b|danych|\bdwh\b|secur|cyber|bezpiecz|\bsoc\b|\baml\b|\bkyc\b|\bcft\b|fraud|risk|ryzyk|credit|kredyt"
+    r"|financ|finans|pricing|actuar|aktuar|insurance|payroll|\btest|\bqa\b|support|market|\bseo\b|treasury|quant"
+    r"|engineer|inżynier|developer|\bweb\b|internetow|sales|sprzeda|laborator|chemi", re.I)
+# На RocketJobs нет раздела IT (IT у них на JustJoin) — берём ближайший; «support» там — колл-центры
+ROCKET_IT = "bi-data"
+# Категории NoFluffJobs, которые считаем IT
+NOFLUFF_IT = {
+    "backend", "frontend", "fullstack", "mobile", "embedded", "testing", "devops", "architecture",
+    "security", "gaming", "artificialIntelligence", "bigData", "data", "support", "itAdministrator",
+    "sysAdministrator", "businessAnalyst", "businessIntelligence", "uxDesigner", "erp", "projectManager",
+    "productManagement", "agile",
+}
+
+
+def site_levels(names, title):
+    """Уровни вакансии по полю сайта; стажировку узнаём и по названию."""
+    found = {SITE_LEVELS.get(n.lower().split()[0]) for n in names or [] if n} - {None}
+    if RX_LEVELS["none"].search(title or ""):
+        found.add("none")
+    return found
+
+
+def offer_levels(offer):
+    """Уровни вакансии. У OLX — по названию и полю «опыт»."""
+    if offer.get("levels"):
+        return offer["levels"]
+    found = {key for key, rx in RX_LEVELS.items() if rx.search(offer.get("title") or "")}
+    if any(p.get("key") == "experience" and p.get("normalizedValue") == "exp_no" for p in offer.get("params") or []):
+        return found | {"none"} if found else {"none", "junior"}
+    return found or {"middle"}
+
+
+def level_query(source, levels):
+    """Уровни чата -> значение фильтра сайта («junior,mid»)."""
+    if source == "olx":  # там только «опыт нужен / не нужен»
+        if set(levels) == {"none"}:
+            return "exp_no"
+        return "exp_yes" if levels and set(levels) <= {"middle", "senior"} else ""
+    return ",".join(dict.fromkeys(LEVEL_QUERY[source][key] for key in levels))
+
+
+def is_analyst(offer):
+    """Бизнес- или системный аналитик в IT, а не аналитик данных, рисков, безопасности…"""
+    title = offer.get("title") or ""
+    if not RX_ANALYST.search(title):
+        return False
+    if RX_ANALYST_BIZ.search(title):
+        return True
+    # просто «аналитик»: на OLX и RocketJobs он бывает и не из IT
+    in_it = offer.get("source") in ("pracuj", "justjoin", "nofluff", "bulldog", "protocol")
+    return not RX_ANALYST_OTHER.search(title) and (in_it or bool(re.search(r"\bIT\b", title)))
+
+
+def iso_time(value):
+    """Дата сайта (ISO с «Z», 7 знаков после секунд, без пояса; или миллисекунды) -> ISO с поясом."""
+    if isinstance(value, (int, float)):
+        return datetime.fromtimestamp(value / 1000, timezone.utc).isoformat()
+    if not value:
+        return None
+    value = re.sub(r"(\.\d{6})\d+", r"\1", value.replace("Z", "+00:00"))
+    try:
+        dt = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).isoformat()
+
+
+def board_offer(source, key, title, url, created, company="", place="", salary="", details=(), levels=()):
+    return {
+        "id": BOARDS[source][1] + zlib.crc32(key.encode()),
+        "source": source, "title": title or "Без названия", "url": url, "createdTime": iso_time(created),
+        "company": company or "", "place": place, "salary_text": salary or "",
+        "details": [d for d in details if d], "levels": site_levels(levels, title), "description": "",
+    }
+
+
+def salary_range(lo, hi, currency, unit=""):
+    if not lo and not hi:
+        return ""
+    fmt = lambda v: f"{v:,.0f}".replace(",", " ") if isinstance(v, (int, float)) else str(v)
+    amount = fmt(lo) if not hi or lo == hi else (fmt(hi) if not lo else f"{fmt(lo)}–{fmt(hi)}")
+    return f"{amount} {currency or ''}{('/' + unit) if unit else ''}".strip()
+
+
+def next_flight_offers(text):
+    """Список вакансий JustJoin / RocketJobs: он лежит в потоке данных Next.js (self.__next_f)."""
+    chunks = re.findall(r'self\.__next_f\.push\(\[1,"(.*?)"\]\)</script>', text, re.S)
+    full = "".join(json.loads('"' + c + '"') for c in chunks)
+    i = full.find('{"offers":[')
+    if i < 0:
+        raise ValueError("на странице нет списка вакансий")
+    return json.JSONDecoder().raw_decode(full[i:])[0]["offers"]
+
+
+def in_city(text, city):
+    """Есть ли город в строке сайта: «Poznań», «Poznan», «Warsaw, Poznan»…"""
+    text = (text or "").lower()
+    return any(name.lower() in text for name in (CITIES[city]["pl"], CITIES[city]["en"]))
+
+
+def jj_url(source, place, category="", levels="", remote=False):
+    """Поиск JustJoin / RocketJobs, новые сверху: по умолчанию сайты сортируют не по дате."""
+    base, param = (("https://justjoin.it/job-offers/", "experience-levels") if source == "justjoin"
+                   else ("https://rocketjobs.pl/oferty-pracy/", "experience-level"))
+    url = base + place + (f"/{category}" if category else "") + "?orderBy=DESC&sortBy=newest"
+    return url + (f"&{param}={levels}" if levels else "") + ("&workplace=remote" if remote else "")
+
+
+def fetch_jj_like(source, url, remote_only, city=None):
+    """city — оставить только сам город (сайт подмешивает пригороды)."""
+    out = []
+    for o in next_flight_offers(fetch_html(url)):
+        if remote_only and o.get("workplaceType") != "remote":
+            continue
+        if city and not in_city(o.get("city"), city):
+            continue
+        sal = next((e for e in o.get("employmentTypes") or [] if e.get("currencySource") == "original"), None)
+        salary = salary_range(sal.get("from"), sal.get("to"), (sal.get("currency") or "").upper(),
+                              {"month": "мес", "hour": "час"}.get(sal.get("unit"), "")) if sal else ""
+        base = "https://justjoin.it/job-offer/" if source == "justjoin" else "https://rocketjobs.pl/oferta-pracy/"
+        # publishedAt — дата «освежения», lastPublishedAt бывает раньше; берём более раннюю
+        dates = [d for d in (o.get("publishedAt"), o.get("lastPublishedAt")) if d]
+        street = o.get("street") if o.get("street") not in ("0", "-", o.get("city")) else ""
+        place = ", ".join(x for x in (o.get("city"), street) if x)
+        out.append(board_offer(
+            source, o["slug"], o.get("title"), base + o["slug"], min(dates) if dates else None,
+            o.get("companyName"), place + (" · удалёнка" if o.get("workplaceType") == "remote" else ""),
+            salary + (f" {sal.get('type')}" if salary and sal.get("type") else ""),
+            [{"full_time": "полная занятость", "part_time": "неполная занятость"}.get(o.get("workingTime"))],
+            [o.get("experienceLevel")],
+        ))
+    return out
+
+
+def nofluff_url(place, category="", levels=""):
+    """page=5 — сразу первые 100 вакансий: сортировки по дате у сайта нет, а на обычной странице их 20."""
+    url = "https://nofluffjobs.com/pl/" + "/".join(p for p in (place, category) if p) + "?page=5"
+    return url + (f"&criteria=seniority%3D{levels}" if levels else "")
+
+
+def fetch_nofluff(url):
+    text = fetch_html(url)
+    m = re.search(r'<script id="serverApp-state" type="application/json">(.*?)</script>', text, re.S)
+    if not m:
+        raise ValueError("на странице нет данных")
+    state = json.loads(m.group(1))
+    postings = next((v["postings"] for v in state.values() if isinstance(v, dict) and "postings" in v), [])
+    out = []
+    for o in postings:
+        if o.get("category") not in NOFLUFF_IT:
+            continue
+        places = [x.get("city") for x in (o.get("location") or {}).get("places") or [] if x.get("city")]
+        sal = o.get("salary") or {}
+        out.append(board_offer(
+            "nofluff", o["url"], o.get("title"), "https://nofluffjobs.com/pl/job/" + o["url"], o.get("posted"),
+            o.get("name"), ", ".join(dict.fromkeys(places[:3])),
+            salary_range(sal.get("from"), sal.get("to"), sal.get("currency")) + (f" {sal['type']}" if sal.get("type") else ""),
+            [", ".join(o.get("seniority") or [])], o.get("seniority"),
+        ))
+    return out
+
+
+def next_data(url):
+    m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', fetch_html(url), re.S)
+    if not m:
+        raise ValueError("на странице нет данных")
+    return json.loads(m.group(1))["props"]["pageProps"]
+
+
+def fetch_bulldog(city, levels="", analyst=False):
+    """Город и удалёнка; city=None — вся Польша."""
+    name = CITIES[city]["pl"] if city else ""
+    filters = (city and "city," + urllib.parse.quote(name), levels and "experienceLevel," + levels,
+               analyst and "role,analyst", "order,published,desc")
+    out = []
+    for o in next_data("https://bulldogjob.pl/companies/jobs/s/" + "/".join(f for f in filters if f)).get("jobs") or []:
+        remote = o.get("remote") or ((o.get("environment") or {}).get("remotePossible") or 0) >= 100
+        here = not city or in_city(o.get("city"), city)
+        if not here and not remote:
+            continue
+        contracts = [label for flag, label in (("contractEmployment", "UoP"), ("contractB2b", "B2B")) if o.get(flag)]
+        out.append(board_offer(
+            "bulldog", o["id"], o.get("position"), "https://bulldogjob.pl/companies/jobs/" + o["id"],
+            None,  # даты в списке нет — возьмём со страницы вакансии
+            (o.get("company") or {}).get("name"), (o.get("city") or "") + (" · удалёнка" if remote else ""),
+            "", [", ".join(contracts)], [o.get("experienceLevel")],
+        ))
+    return out
+
+
+def protocol_url(place, levels="", analyst=False):
+    filters = (analyst and "business-analytics;sp", levels and f"{levels};p", place)
+    return "https://theprotocol.it/filtry/" + "/".join(f for f in filters if f)
+
+
+def fetch_protocol(url, city):
+    """Город и удалёнка; city=None — вся Польша."""
+    name = CITIES[city]["pl"] if city else None
+    out = []
+    for o in (next_data(url).get("offersResponse") or {}).get("offers") or []:
+        levels = {x.get("value") for x in o.get("positionLevels") or []}
+        modes = set(o.get("workModes") or [])
+        cities = [w.get("city") for w in o.get("workplace") or [] if w.get("city")]
+        cities.sort(key=lambda c: c != name)  # свой город первым: показываем только два
+        remote = bool(modes & {"remote", "zdalna"})
+        here = not name or name in cities
+        if not here and not remote:
+            continue
+        sal = o.get("salary") or {}
+        unit = ((sal.get("timeUnit") or {}).get("shortForm") or "").rstrip(".")
+        out.append(board_offer(
+            "protocol", o["offerUrlName"], o.get("title"), "https://theprotocol.it/szczegoly/praca/" + o["offerUrlName"],
+            o.get("publicationDateUtc"), o.get("employer"),
+            ", ".join(cities[:2]) + (" · удалёнка" if remote else ""),
+            salary_range(sal.get("from"), sal.get("to"), sal.get("currency"), unit), [", ".join(sorted(modes))], levels,
+        ))
+    return out
+
+
+def fetch_pracuj_junior(city, remote, levels, analyst=False):
+    """city=None — вся Польша; remote=True — удалёнка из любых городов."""
+    url = pracuj_url(None if remote else city, PRACUJ_IT, levels, analyst, remote)
+    data = next(q for q in pracuj_queries(url) if q["queryKey"][0] == "jobOffers")["state"]["data"]
+    return [o for o in (pracuj_offer(g, city, remote_ok=remote) for g in data.get("groupedOffers") or []) if o]
+
+
+def junior_feeds(city, sites, levels, analyst=False):
+    """[(сайт, функция без аргументов)] — загрузки IT-вакансий.
+    city — свой город + удалёнка; None — вся Польша (удалёнка там и так есть).
+    levels — ключи LEVELS; что фильтр сайта пропустил лишнего, отсеет it_matches()."""
+    levels = [key for key in LEVELS if key in levels]
+    lv = {site: level_query(site, levels) for site in JUNIOR_SITES}
+    if "none" in levels:
+        lv["pracuj"] = lv["pracuj"].replace("1,2", "1", 1)  # 2 — физический труд, в IT не нужен
+    jj_cat, nf_cat = ("analytics", "business-analyst") if analyst else ("", "")
+    pracuj = lambda remote: ("pracuj", lambda: fetch_pracuj_junior(city, remote, lv["pracuj"], analyst))
+    justjoin = lambda place, remote: ("justjoin", lambda: fetch_jj_like(
+        "justjoin", jj_url("justjoin", place, jj_cat, lv["justjoin"]), remote))
+    rocket = lambda place, remote: ("rocketjobs", lambda: fetch_jj_like(
+        "rocketjobs", jj_url("rocketjobs", place, ROCKET_IT, lv["rocketjobs"], remote), remote))
+    nofluff = lambda place: ("nofluff", lambda: fetch_nofluff(nofluff_url(place, nf_cat, lv["nofluff"])))
+    protocol = lambda place: ("protocol", lambda: fetch_protocol(
+        protocol_url(place, lv["protocol"], analyst), city))
+    olx = lambda: fetch_listing(
+        OLX_IT, city, words="analityk" if analyst else "", experience=lv["olx"])[0]
+    bulldog = lambda: fetch_bulldog(city, lv["bulldog"], analyst)
+    feeds = [("olx", olx), ("bulldog", bulldog), pracuj(False)]
+    if city:
+        feeds += [
+            pracuj(True), justjoin(city, False), justjoin("remote", True),
+            rocket(city, False), rocket("wszystkie-lokalizacje", True),
+            nofluff(city), nofluff("praca-zdalna"), protocol(f"{city};wp"), protocol("zdalna;rw"),
+        ]
+    else:
+        feeds += [justjoin("all-locations", False), rocket("wszystkie-lokalizacje", False),
+                  nofluff("" if analyst else "praca-it"), protocol("")]
+    return [(JUNIOR_SITES[key], fn) for key, fn in feeds if key in sites]
+
+
+def fill_dates(offers, posting=None):
+    """У Bulldogjob даты в списке нет — берём со страницы вакансии (заодно и описание).
+    Там только день, без времени."""
+    posting = posting or fetch_job_posting
+
+    def fill(o):
+        try:
+            desc, posted = posting(o["url"])
+        except Exception as e:
+            log.warning("Страница %s ошибка: %s", o["url"], e)
+            return
+        o["description"] = o.get("description") or desc
+        o["createdTime"] = o.get("createdTime") or iso_time(posted)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(fill, offers))
+
+
+def fetch_job_posting(url):
+    """Описание (HTML) и дата публикации со страницы вакансии: разметка schema.org JobPosting."""
+    text = fetch_html(url)
+    for m in re.finditer(r'<script[^>]*application/ld\+json[^>]*>(.*?)</script>', text, re.S):
+        try:
+            data = json.loads(m.group(1))
+        except ValueError:
+            continue
+        items = data.get("@graph", [data]) if isinstance(data, dict) else data
+        for it in items:
+            if isinstance(it, dict) and it.get("@type") == "JobPosting":
+                return it.get("description") or "", it.get("datePosted")
+    return "", None
+
+
+def category_feeds(key, sources):
+    """Что загружать для категории: [(сайт, раздел OLX / категории Pracuj / раздел RocketJobs)]."""
+    feeds = []
+    if "olx" in sources:
+        feeds += [("olx", path) for path in CATEGORIES[key][1]]
+    if "pracuj" in sources:
+        feeds.append(("pracuj", PRACUJ_CATEGORIES[key]))
+    if "rocketjobs" in sources:
+        feeds += [("rocketjobs", cat) for cat in ROCKET_MAIN.get(key, [])]
+    return feeds
+
+
+def chat_feeds(chat, categories):
+    """Что загружать чату: [(сайт, запрос, уровни)]."""
+    levels = tuple(key for key in LEVELS if key in chat["levels"])
+    return [(s, query, levels) for key in categories for s, query in category_feeds(key, chat["sources"])]
+
+
+def fetch_feed(source, query, city, page=1, levels=()):
+    """Одна страница выдачи в городе: (вакансии, всего страниц). У RocketJobs — одна страница.
+    query — из category_feeds(); лишнее потом отсеет offer_matches()."""
+    levels = level_query(source, levels)
+    if source == "pracuj":
+        return fetch_pracuj(query, city, page, levels)
+    if source == "olx":
+        ads, pages = fetch_listing(query, city, page, experience=levels)
+        # в общем разделе Praca есть и IT — оно приходит отдельно
+        return [o for o in ads if (o.get("category") or {}).get("id") not in OLX_IT_IDS], pages
+    if page > 1:
+        return [], 1
+    return fetch_jj_like(source, jj_url(source, city, query, levels), False, city), 1
+
+
+def offer_key(offer):
+    """Одна вакансия бывает на нескольких сайтах (Pracuj и theprotocol — один владелец):
+    копии узнаём по названию и компании. У OLX компании нет — там только id."""
+    company = offer.get("company") if offer.get("source") not in (None, "olx") else ""
+    if not company:
+        return offer["id"]
+    return (re.sub(r"\W+", " ", offer["title"].lower()).strip(), re.sub(r"\W+", " ", company.lower()).strip())
+
+
+def dedup(offers):
+    """Оставляет первую из копий (порядок сохраняется), id всех копий — в её поле copies."""
+    first = {}
+    for o in offers:
+        key = offer_key(o)
+        if key not in first:
+            first[key] = {**o, "copies": []}
+        first[key]["copies"].append(o["id"])
+    return list(first.values())
+
+
+def pick(offers, count, blocked, posting=None):
+    """Первые count вакансий без требований из «Скрывать» (blocked).
+    В выдаче сайтов «Джун» описания нет — загружаем страницы порциями, пока не наберём."""
+    if not blocked:
+        return offers[:count]
+    found = []
+    for i in range(0, min(len(offers), 40), 8):
+        part = offers[i:i + 8]
+        fill_dates([o for o in part if o.get("source") in BOARDS and not o.get("description")], posting)
+        found += [o for o in part if not blocked & offer_requirements(o)]
+        if len(found) >= count:
+            break
+    return found[:count]
+
+
+def is_job_page(url):
+    """Адрес и правда ведёт на сайт вакансий, а не, например, в локальную сеть (/add принимает любой)."""
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname or ""
+    return parts.scheme == "https" and any(host == d or host.endswith("." + d) for d in SITE_DOMAINS)
+
+
+def site_name(url):
+    return next((name for domain, name in SITE_DOMAINS.items() if domain in (url or "")), "OLX")
+
+
+def parse_time(value):
+    try:
+        return datetime.fromisoformat(value).timestamp()
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def blocked_reqs(chat, key="levels"):
+    """Требования из «Скрывать». «Опыт» не считаем, если выбран Middle или Senior: они без опыта не бывают.
+    key — чьи уровни: levels (другая работа) или junior_levels (IT)."""
+    blocked = set(chat["block_reqs"])
+    return blocked - {"experience"} if {"middle", "senior"} & set(chat[key]) else blocked
+
+
+def it_matches(offer, chat):
+    """Подходит ли вакансия под «Настройки (IT)». Требования — общие, телефон не нужен."""
+    levels = set(chat["junior_levels"])
+    return ((not chat["analyst"] or is_analyst(offer)) and (not levels or bool(offer_levels(offer) & levels))
+            and not blocked_reqs(chat, "junior_levels") & offer_requirements(offer))
+
+
+def offer_matches(offer, chat):
+    if chat["levels"] and not offer_levels(offer) & set(chat["levels"]):
+        return False
+    blocked = blocked_reqs(chat)
+    if offer.get("source") != "olx" and offer.get("source"):
+        # город уже проверен при загрузке; телефонов другие сайты не публикуют — фильтр только для OLX
+        return not (blocked and blocked & offer_requirements(offer))
+    city_id = CITIES[chat["city"]]["city_id"]
+    loc_city_id = (offer.get("location") or {}).get("cityId")
+    if loc_city_id and loc_city_id != city_id:
+        return False  # OLX подмешивает пригороды — оставляем только сам город
+    if chat["phone_only"] and not ((offer.get("contact") or {}).get("phone") or text_phones(offer)):
+        return False
+    return not (blocked and blocked & offer_requirements(offer))
+
+
+# --------------------------------------------------------------------------
+# Требования вакансии (права, опыт, сертификаты)
+# --------------------------------------------------------------------------
+
+# Ключ -> название переключателя в окне «Требования»
+REQUIREMENTS = {
+    "lic_a": "Права кат. A",
+    "lic_b": "Права кат. B",
+    "lic_cd": "Права C, D и остальные",
+    "experience": "Опыт",
+    "sanepid": "Книжка sanepid",
+    "udt": "UDT (погрузчик и др.)",
+    "student": "Статус студента",
+    "own_car": "Свой автомобиль",
+}
+
+# Поля OLX, которые работодатель отмечает галочками: (ключ поля, значение) -> требование
+REQ_PARAMS = {
+    ("driving_license", "cata"): "lic_a",
+    ("driving_license", "catb"): "lic_b",
+    ("driving_license", "catc"): "lic_cd",
+    ("driving_license", "catce"): "lic_cd",
+    ("driving_license", "catd"): "lic_cd",
+    ("driving_license", "catde"): "lic_cd",
+    ("experience", "exp_yes"): "experience",
+    ("special_requirements", "sanitary_card"): "sanepid",
+    ("special_requirements", "student_status"): "student",
+    ("udt_forklift_qualifications", "udt_forklift_1"): "udt",
+    ("udt_forklift_qualifications", "udt_forklift_2_3"): "udt",
+    ("udt_forklift_qualifications", "udt_forklift_others"): "udt",
+}
+
+# Строка с этими словами — пожелание, а не требование («mile widziane», «atut»…)
+RX_OPTIONAL = re.compile(
+    r"mile widzian|atut|plus|nie jest (wymagan|konieczn|potrzebn)|nie wymagamy|nie musisz|nie potrzebujesz"
+    r"|nie masz|bez (zakupu )?własn|bez status|bez prawa jazdy|wynaj|(również|także) (osob|osób|dla)"
+    r"|pomoc\w* w (zdobyciu|uzyskaniu|wyrobieniu)|zdoby\w*|nabyci\w*|nabędziesz|\bkurs\w*"
+    r"|jeśli (posiadasz|masz)|jeżeli (posiadasz|masz)|wyrobimy|na nasz koszt|brutto\s*=\s*netto"
+    r"|opłacimy|sfinansujemy|dofinans|zapewniamy|oferujemy|szkoleni\w*|pomaga\w* (wyrobić|w)"
+    r"|wynagrodzeni|stawk|netto|dla osób ze status|w przypadku osób|\bulg"
+)
+# Категория прав: «b», «c+e», «ce», «am»… Одиночное «a» — только если за ним не идёт слово
+# (иначе «kat. B, a także…» дало бы ложное «A»).
+_LIC = r"(?:am|a1|a2|c1|d1|ce|de|be|[bcdt](?:\s*\+\s*e)?|a(?!\s*[a-ząćęłńóśźż]{2}))(?![\w+])"
+RX_LIC_LIST = re.compile(
+    r"(?:\bkat\b\.?|\bkategori\w*\b|praw\w* jazdy|\bprawk\w*\b)\s*:?\s*"
+    rf"({_LIC}(?:\s*(?:,|/|\bi\b|\blub\b|\boraz\b|\+)\s*{_LIC})*)"
+)
+RX_LIC_ANY = re.compile(r"praw\w* jazdy|\bprawk\w*")
+RX_CE = re.compile(r"\b[cd]\s*\+\s*e\b")
+RX_TEXT = {
+    "sanepid": re.compile(r"sanepid|książeczk\w* (zdrowia|sanitar)|orzeczeni\w* (do celów )?sanitarno"),
+    "udt": re.compile(
+        r"uprawnie\w*.{0,20}\budt\b|\budt\b.{0,25}(wózk|wjo|podest|żuraw|suwnic)|\bz udt\b"
+        r"|uprawnieni\w*.{0,30}wózk\w*|operator\w* wózk\w* widłow"
+    ),
+    "student": re.compile(r"status\w* (ucznia|student\w*)"),
+    "own_car": re.compile(r"własn\w* (samoch\w*|auto\w*|pojazd\w*)|z własnym (samochodem|autem)|na własne auto"),
+}
+
+
+def _licence_groups(cats):
+    groups = set()
+    for c in cats:
+        c = re.sub(r"[\s+]", "", c)  # «c + e» -> «ce»
+        if c.startswith("a"):
+            groups.add("lic_a")
+        elif c in ("b", "be"):  # B+E — прицеп к легковому, считаем как B
+            groups.add("lic_b")
+        else:
+            groups.add("lic_cd")
+    return groups
+
+
+def offer_requirements(offer):
+    """Что требуется в вакансии: по полям OLX и по тексту объявления."""
+    reqs = set()
+    for p in offer.get("params") or []:
+        v = p.get("normalizedValue")
+        for x in (v if isinstance(v, list) else [v]):
+            if (p.get("key"), x) in REQ_PARAMS:
+                reqs.add(REQ_PARAMS[(p.get("key"), x)])
+
+    text = re.sub(r"<[^>]+>", "\n", offer.get("description") or "")
+    text = html.unescape(offer.get("title", "") + "\n" + text).lower()
+    for line in text.split("\n"):
+        if not line.strip() or RX_OPTIONAL.search(line):
+            continue
+        cats = [c for m in RX_LIC_LIST.finditer(line)
+                for c in re.split(r"\s*(?:,|/|\bi\b|\blub\b|\boraz\b)\s*", m.group(1)) if c]
+        if RX_CE.search(line):
+            cats.append("ce")
+        if cats:
+            reqs |= _licence_groups(cats)
+        elif RX_LIC_ANY.search(line):
+            reqs.add("lic_b")  # «prawo jazdy» без категории — почти всегда B
+        for key, rx in RX_TEXT.items():
+            if rx.search(line):
+                reqs.add(key)
+    return reqs
+
+
+def format_salary(s):
+    lo, hi = s.get("from"), s.get("to")
+    cur = s.get("currencyCode") or "PLN"
+    period = {"hourly": "/час", "monthly": "/мес"}.get(s.get("period"), "")
+    if lo and hi and lo != hi:
+        amount = f"{lo:g}–{hi:g}"
+    else:
+        amount = f"{(lo or hi):g}" if (lo or hi) else ""
+    if not amount:
+        return s.get("label") or ""
+    return f"{amount} {cur}{period}"
+
+
+# Польский номер: 9 цифр, можно с +48 и пробелами/дефисами («600 123 456», «+48 600-123-456»)
+RX_PHONE = re.compile(r"(?<![\d+])(?:\+?48[\s-]?)?[1-9](?:[\s-]?\d){8}(?!\d)")
+
+
+def text_phones(offer):
+    """Номера телефонов, которые работодатель написал прямо в тексте объявления.
+
+    Номер за кнопкой «Pokaż numer» OLX показывает только вошедшим в аккаунт —
+    бот его не получает, поэтому берём то, что есть в тексте.
+    """
+    text = html.unescape(re.sub(r"<[^>]+>", " ", offer.get("description") or ""))
+    found = []
+    for m in RX_PHONE.finditer(text):
+        groups = re.findall(r"\d+", m.group(0))
+        if len(groups) > 1 and any(len(g) > 3 for g in groups):
+            continue  # «8000-11000» — это зарплата, а не номер (в номерах группы по 1–3 цифры)
+        digits = "".join(groups)
+        if len(digits) == 11:
+            digits = digits[2:]  # убираем 48
+        number = f"+48 {digits[:3]} {digits[3:6]} {digits[6:]}"
+        if number not in found:
+            found.append(number)
+    return found[:2]
+
+
+def description_text(offer):
+    """Описание вакансии простым текстом (OLX отдаёт его в HTML)."""
+    text = offer.get("description") or ""
+    text = re.sub(r"(?i)<br\s*/?>|</p>|</li>|</div>", "\n", text)
+    text = re.sub(r"(?i)<li[^>]*>", "• ", text)
+    text = html.unescape(re.sub(r"<[^>]+>", "", text))
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+TRANSLATE_URL = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=ru&dt=t"
+TRANSLATE_CHUNK = 1800  # символов в одном запросе к переводчику
+
+
+def translate_ru(text):
+    """Перевод на русский через бесплатный Google Translate (без ключа)."""
+    chunks, cur = [], ""
+    for line in text.split("\n"):
+        while len(line) > TRANSLATE_CHUNK:  # очень длинная строка без переносов
+            chunks.append(line[:TRANSLATE_CHUNK])
+            line = line[TRANSLATE_CHUNK:]
+        if cur and len(cur) + len(line) + 1 > TRANSLATE_CHUNK:
+            chunks.append(cur)
+            cur = ""
+        cur = f"{cur}\n{line}" if cur else line
+    if cur:
+        chunks.append(cur)
+    out = []
+    for chunk in chunks:
+        req = urllib.request.Request(
+            TRANSLATE_URL,
+            data=urllib.parse.urlencode({"q": chunk}).encode(),
+            headers={"User-Agent": OLX_HEADERS["User-Agent"],
+                     "Content-Type": "application/x-www-form-urlencoded;charset=utf-8"},
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode())
+        out.append("".join(part[0] for part in data[0] if part and part[0]))
+    return "\n".join(out)
+
+
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/" + GEMINI_MODEL
+RX_GEMINI_KEY = re.compile(r"[\w.-]{20,200}", re.A)
+EXPLAIN_PROMPT = """Ты помогаешь другу, который ищет работу в Польше и читает по-русски.
+Говоришь с ним напрямую, на «ты»: «тебе подойдёт», «тебя возьмут», «тебе придётся».
+Никогда не пиши о нём в третьем лице («кандидат», «соискатель», «он»).
+По вакансии ответь коротко и по делу, без воды, без эмодзи и без markdown (никаких * и #).
+
+Формат:
+2-3 предложения: что за работа на деле и что тебе придётся делать.
+Строка «Стоит ли: ...» — да / нет / смотря что, и почему в одну фразу, обращаясь к нему (зарплата, условия, подвохи: нет ставки, агентство, размытое описание, тяжёлые требования).
+
+Затем пустая строка и ровно 4 строки:
+Договор: тип договора как в оригинале (umowa o pracę / zlecenie / B2B...) и в скобках 2-3 слова, что это значит
+Оплата: сколько платят (за час или в месяц, brutto/netto, если указано), полная или неполная занятость
+График: смены, часы, дни
+Район: район или точный адрес, если он есть в тексте
+
+Чего нет в тексте — пиши «не указано». Ничего не выдумывай."""
+
+
+def check_gemini_key(key):
+    """Почему ключ не годится; None — годится (или проверить не вышло: нет связи)."""
+    if not RX_GEMINI_KEY.fullmatch(key):
+        return "Это не похоже на ключ."
+    try:
+        with urllib.request.urlopen(urllib.request.Request(GEMINI_URL, headers={"x-goog-api-key": key}), timeout=15):
+            return None
+    except urllib.error.HTTPError as e:
+        return "Ключ не подошёл." if e.code in (400, 401, 403) else None
+    except Exception as e:
+        log.warning("Проверка ключа Gemini: %s", e)
+        return None
+
+
+def explain_ru(card, text, chat):
+    """Короткое объяснение вакансии от Gemini: что за работа, стоит ли браться, условия."""
+    lacks = [REQUIREMENTS[k] for k in chat["block_reqs"] if k in REQUIREMENTS]
+    prompt = f"Карточка вакансии:\n{card}\n\nОписание:\n{text[:12000]}"
+    if chat["about_me"]:
+        prompt += ("\n\nМой опыт в IT: " + chat["about_me"] + "\n\nЕсли это вакансия в IT, оцени «Стоит ли» по нему: "
+                   "возьмут ли тебя с таким опытом и что тебе даст эта работа. Если вакансия не в IT, мой опыт, учёбу "
+                   "и проекты не учитывай и не упоминай: я ищу любую работу, оценивай только её саму и условия.")
+    if lacks:
+        prompt += "\n\nЯ не подхожу под такие требования: " + ", ".join(lacks) + ". Учти это в «Стоит ли»."
+    body = {
+        "systemInstruction": {"parts": [{"text": chat["ai_prompt"] or EXPLAIN_PROMPT}]},
+        "contents": [{"parts": [{"text": prompt}]}],
+    }
+    req = urllib.request.Request(
+        GEMINI_URL + ":generateContent",
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json", "x-goog-api-key": chat["gemini_key"]},
+    )
+    with urllib.request.urlopen(req, timeout=25) as resp:
+        data = json.loads(resp.read().decode())
+    parts = data["candidates"][0]["content"]["parts"]
+    out = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+    out = re.sub(r"[*#]+", "", out)
+    return re.sub(r"\n{3,}", "\n\n", out).strip()
+
+
+def desc_view(title, url, text, translated=True):
+    """Перевод описания на месте вакансии. Telegram — до 4096 символов в сообщении."""
+    head = f"<b>{html.escape(title)}</b>\n\n"
+    if not translated:
+        head += "<i>Перевод недоступен, оригинал:</i>\n\n"
+    body = html.escape(text)
+    if len(head) + len(body) > 3900:
+        body = html.escape(text[:3900 - len(head) - 60].rstrip()) + "…"
+    kb = [
+        [{"text": f"Открыть на {site_name(url)}", "url": url}],
+        [{"text": "Прочитал", "callback_data": "desc:back"}],
+    ]
+    return head + body, kb
+
+
+def created_str(offer):
+    try:
+        return datetime.fromisoformat(offer.get("createdTime")).astimezone().strftime("%d.%m %H:%M")
+    except (TypeError, ValueError):
+        return ""
+
+
+def offer_keyboard(offer, site):
+    info = [{"text": "Описание", "callback_data": f"desc:{offer['id']}"},
+            {"text": "Объяснение", "callback_data": f"expl:{offer['id']}"}]
+    keyboard = [
+        [{"text": f"Открыть на {site}", "url": offer["url"]}],
+        [{"text": "Откликнулся", "callback_data": f"app:add:{offer['id']}"},
+         {"text": "Не интересно", "callback_data": f"app:hide:{offer['id']}"}],
+    ]
+    # у Pracuj и сайтов «Джун» описание загрузится при нажатии
+    if offer.get("source") in ("pracuj", *BOARDS) or description_text(offer):
+        keyboard.insert(0, info)
+    return keyboard
+
+
+def format_board(offer):
+    """Вакансия Pracuj или сайтов «Джун» (у них одинаковый вид)."""
+    lines = [f"<b>{html.escape(offer['title'])}</b>"]
+    for value in (offer["salary_text"], offer["place"], " · ".join(offer["details"])):
+        if value:
+            lines.append(html.escape(value))
+    site = BOARDS[offer["source"]][0] if offer["source"] in BOARDS else "Pracuj.pl"
+    meta = [x for x in (site, offer["company"], created_str(offer)) if x]
+    lines.append(f"<i>{html.escape(' · '.join(meta))}</i>")
+    return "\n".join(lines), offer_keyboard(offer, site_name(offer["url"]))
+
+
+def format_offer(offer):
+    if offer.get("source") == "pracuj" or offer.get("source") in BOARDS:
+        return format_board(offer)
+    title = html.escape(offer.get("title", "Без названия"))
+    loc = offer.get("location") or {}
+    place = ", ".join(x for x in [loc.get("cityName"), loc.get("districtName")] if x)
+    salary = format_salary(offer["salary"]) if offer.get("salary") else ""
+    details = []
+    for p in offer.get("params") or []:
+        if p.get("key") in ("type", "agreement") and p.get("value"):
+            details.append(p["value"])
+
+    has_phone = (offer.get("contact") or {}).get("phone")
+    created = created_str(offer)
+
+    lines = [f"<b>{title}</b>"]
+    if salary:
+        lines.append(html.escape(salary))
+    if place:
+        lines.append(html.escape(place))
+    if details:
+        lines.append(html.escape(" · ".join(details)))
+    phones = text_phones(offer)
+    if phones:
+        contact = ", ".join(phones)
+    elif has_phone:
+        contact = "Телефон на OLX"
+    else:
+        contact = "Только чат OLX"
+    meta = [contact] + (["агентство"] if offer.get("isBusiness") else []) + ([created] if created else [])
+    lines.append(f"<i>{html.escape(' · '.join(meta))}</i>")
+    offer.setdefault("url", "https://www.olx.pl/praca/")
+    return "\n".join(lines), offer_keyboard(offer, "OLX")
+
+
+# --------------------------------------------------------------------------
+# Интерфейс
+# --------------------------------------------------------------------------
+
+def mark(on, label):
+    return f"✅ {label}" if on else label
+
+
+def settings_text(chat):
+    city = CITIES[chat["city"]]["name"]
+    state = lambda on: "🟢 работает" if on else "🔴 на паузе"
+    return (f"<b>Вакансии</b>\n\nГород: <b>{city}</b>\n"
+            f"IT: <b>{state(chat['it_active'])}</b>\nДругая работа: <b>{state(chat['active'])}</b>")
+
+
+def settings_keyboard(chat):
+    cities = [{"text": mark(chat["city"] == key, c["name"]), "callback_data": f"city:{key}"}
+              for key, c in CITIES.items()]
+    return [
+        *(cities[i:i + 2] for i in range(0, len(cities), 2)),
+        [{"text": f"{'Пауза' if chat['it_active'] else 'Запуск'} (IT)", "callback_data": "ittoggle"}],
+        [{"text": f"{'Пауза' if chat['active'] else 'Запуск'} (другая работа)", "callback_data": "toggle"}],
+        [{"text": "Свежие вакансии", "callback_data": "search"}, {"text": "Джун", "callback_data": "junior"}],
+        [{"text": "Настройки", "callback_data": "set"}, {"text": "Мои отклики", "callback_data": "myapps"}],
+        [{"text": "История", "callback_data": "hist:0"}, {"text": "Очистить чат", "callback_data": "clear"}],
+    ]
+
+
+BACK = [{"text": "‹ Меню", "callback_data": "menu"}]
+BACK_SET = [{"text": "‹ Настройки", "callback_data": "set"}]
+BACK_GEN = [{"text": "‹ Настройки (другая работа)", "callback_data": "gen"}]
+BACK_IT = [{"text": "‹ Настройки (IT)", "callback_data": "jset"}]
+BACK_APPS = [{"text": "‹ Мои отклики", "callback_data": "myapps"}]
+
+SET_VIEW = ("<b>Настройки</b>", [
+    [{"text": "Настройки (IT)", "callback_data": "jset"}],
+    [{"text": "Настройки (другая работа)", "callback_data": "gen"}],
+    [{"text": "Gemini", "callback_data": "ai"}],
+    BACK,
+])
+MYAPPS_VIEW = ("<b>Мои отклики</b>", [
+    [{"text": "Все", "callback_data": "apps:0"}, {"text": "Джун", "callback_data": "apps:0j"}],
+    BACK,
+])
+
+
+def general_view(chat):
+    """Окно «Настройки (другая работа)»: сайты, категории и фильтры рассылки и «Свежих вакансий»."""
+    cats = ", ".join(CATEGORIES[c][0] for c in CATEGORY_ORDER if c in chat["categories"]) or "не выбраны"
+    hidden = ", ".join(REQUIREMENTS[k] for k in REQUIREMENTS if k in chat["block_reqs"]) or "нет"
+    text = (
+        "<b>Настройки (другая работа)</b>\n\n"
+        f"Сайты: <b>{sources_summary(chat)}</b>\n"
+        f"Категории: <b>{cats}</b>\n"
+        f"Уровень: <b>{levels_summary(chat['levels']) or 'любой'}</b>\n"
+        f"Скрывать: <b>{hidden}</b>"
+    )
+    kb = [
+        [{"text": "Сайты", "callback_data": "srcs"}, {"text": "Категории", "callback_data": "cats"}],
+        [{"text": "Уровень", "callback_data": "lvls"}, {"text": "Требования", "callback_data": "reqs"}],
+        [{"text": mark(chat['phone_only'], "Только с телефоном"), "callback_data": "phone"}],
+        BACK_SET,
+    ]
+    return text, kb
+
+
+def ai_view(chat):
+    """Окно «Gemini»: свой ключ, «О себе» и промпт для кнопки «Объяснение»."""
+    text = (
+        "<b>Gemini</b>\n\n"
+        f"Ключ API: <b>{'задан' if chat['gemini_key'] else 'нет'}</b>\n"
+        f"О себе: <b>{html.escape(short(chat['about_me'], 200)) or 'нет'}</b>\n"
+        f"Промпт: <b>{'свой' if chat['ai_prompt'] else 'стандартный'}</b>"
+    )
+    kb = [[{"text": AI_FIELDS[f][0], "callback_data": f"ai:{f}"}] for f in AI_FIELDS]
+    kb.append(BACK_SET)
+    return text, kb
+
+
+def ai_edit_view(chat, field, error=""):
+    """Ввод одного поля окна «Gemini». Сам ключ никогда не показываем."""
+    value = chat[field]
+    if field == "gemini_key":
+        body = "Отправьте ключ. Получить бесплатно: aistudio.google.com/apikey"
+    elif field == "about_me":
+        body = (f"<code>{html.escape(value)}</code>\n\n" if value else "") + (
+            "Отправьте пару слов об опыте и навыках в IT. На поиск не влияет.")
+    else:
+        body = f"<pre>{html.escape(value or EXPLAIN_PROMPT)}</pre>\n\nОтправьте новый промпт."
+    text = f"<b>{AI_FIELDS[field][0]}</b>\n\n" + (f"{error}\n" if error else "") + body
+    kb = []
+    if value:
+        kb.append([{"text": "Вернуть стандартный" if field == "ai_prompt" else "Удалить",
+                    "callback_data": f"aidel:{field}"}])
+    kb.append([{"text": "Отмена", "callback_data": "ai"}])
+    return text, kb
+
+
+REQ_GROUPS = [
+    ("Права", ["lic_a", "lic_b", "lic_cd"]),
+    ("Опыт и документы", ["experience", "sanepid", "udt", "student", "own_car"]),
+]
+
+
+def sources_summary(chat):
+    return ", ".join(SOURCES[s] for s in MAIN_SITES if s in chat["sources"]) or "не выбраны"
+
+
+def sources_view(chat):
+    text = "<b>Сайты</b>"
+    kb = [[{"text": mark(key in chat["sources"], SOURCES[key]), "callback_data": f"src:{key}"}] for key in MAIN_SITES]
+    kb.append(BACK_GEN)
+    return text, kb
+
+
+def junior_view(chat):
+    """Окно «Настройки (IT)»: свой город или вся Польша, уровень, аналитики, платформы."""
+    city = CITIES[chat["city"]]["name"]
+    where = f"{city} + удалёнка" if chat["junior_city"] else "вся Польша"
+    levels = levels_summary(chat["junior_levels"], JUNIOR_LEVELS) or "любой"
+    text = f"<b>Настройки (IT)</b>\n\nГде: <b>{where}</b>\nУровень: <b>{levels}</b>"
+    kb = [[{"text": mark(chat["junior_city"], city), "callback_data": "jcity"}],
+          [{"text": "Изменить уровень", "callback_data": "jlvls"}],
+          [{"text": mark(chat["analyst"], "Только аналитики"), "callback_data": "analyst"}]]
+    sites = [{"text": mark(key in chat["junior_sites"], name), "callback_data": f"jsite:{key}"}
+             for key, name in JUNIOR_SITES.items()]
+    kb += [sites[i:i + 2] for i in range(0, len(sites), 2)]
+    kb.append(BACK_SET)
+    return text, kb
+
+
+def categories_view(chat):
+    text = "<b>Категории</b>"
+    kb, row = [], []
+    for key in CATEGORY_ORDER:
+        if key == "all":
+            continue
+        row.append({"text": mark(key in chat['categories'], CATEGORIES[key][0]), "callback_data": f"cat:{key}"})
+        if len(row) == 2:
+            kb.append(row)
+            row = []
+    if row:
+        kb.append(row)
+    kb.append([{"text": mark('all' in chat['categories'], CATEGORIES['all'][0]), "callback_data": "cat:all"}])
+    kb.append(BACK_GEN)
+    return text, kb
+
+
+def levels_summary(chosen, names=LEVELS):
+    return ", ".join(name for key, name in names.items() if key in chosen)
+
+
+def levels_view(chosen, names=LEVELS, prefix="lvl", back=BACK_GEN):
+    kb = [[{"text": mark(key in chosen, name), "callback_data": f"{prefix}:{key}"}] for key, name in names.items()]
+    kb.append(back)
+    return "<b>Уровень</b>", kb
+
+
+def reqs_view(chat):
+    text = "<b>Скрывать</b>"
+    kb = []
+    for title, keys in REQ_GROUPS:
+        kb.append([{"text": title, "callback_data": "noop"}])
+        for key in keys:
+            on = key in chat["block_reqs"]
+            kb.append([{"text": mark(on, REQUIREMENTS[key]), "callback_data": f"req:{key}"}])
+    kb.append(BACK_GEN)
+    return text, kb
+
+
+def not_ready(chat, it=False):
+    """Чего не хватает для рассылки (it — рассылки IT); None — всё выбрано."""
+    if it:
+        return None if chat["junior_sites"] else "Сначала выберите сайт в «Настройках (IT)»"
+    if not chat["categories"]:
+        return "Сначала выберите категорию"
+    return None if chat["sources"] else "Сначала выберите сайт"
+
+
+def search_view(chat):
+    city = CITIES[chat["city"]]["name"]
+    text = f"<b>Свежие вакансии</b> · {city}"
+    kb = [[{"text": CATEGORIES[key][0], "callback_data": f"find:{key}"}] for key in CATEGORY_ORDER]
+    kb.append(BACK)
+    return text, kb
+
+
+def history_view(store, chat_id, page):
+    total, rows = store.get_history(chat_id, page * HISTORY_PAGE, HISTORY_PAGE)
+    if not total:
+        return "<b>История</b>\n\nПока пусто.", [BACK]
+    pages = (total + HISTORY_PAGE - 1) // HISTORY_PAGE
+    lines = [f"<b>История</b> · {total}" + (f" · стр. {page + 1}/{pages}" if pages > 1 else "") + "\n"]
+    for i, r in enumerate(rows, start=page * HISTORY_PAGE + 1):
+        when = datetime.fromtimestamp(r["ts"]).strftime("%d.%m %H:%M")
+        lines.append(f'{i}. <a href="{html.escape(r["url"])}">{html.escape(r["title"])}</a> · {when}')
+    nav = []
+    if page > 0:
+        nav.append({"text": "‹ Новее", "callback_data": f"hist:{page - 1}"})
+    if page < pages - 1:
+        nav.append({"text": "Старее ›", "callback_data": f"hist:{page + 1}"})
+    return "\n".join(lines), ([nav] if nav else []) + [BACK]
+
+
+# ---- трекер откликов ----
+
+def fmt_date(ts):
+    return datetime.fromtimestamp(ts).strftime("%d.%m")
+
+
+def short(text, limit):
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def offer_from_message(msg):
+    """Название и ссылка вакансии из сообщения бота, под которым нажали кнопку."""
+    first = (msg.get("text") or "").split("\n", 1)[0]
+    title = re.sub(r"^[^\w«\"(]+", "", first)  # у старых сообщений в начале значок 🆕/🔎
+    url = next(
+        (b["url"] for row in (msg.get("reply_markup") or {}).get("inline_keyboard", []) for b in row if b.get("url")),
+        "https://www.olx.pl/praca/",
+    )
+    return title.strip() or "Без названия", url
+
+
+def title_from_url(url):
+    """Название для /add без названия: из адреса объявления OLX или Pracuj, иначе — домен."""
+    m = re.search(r"/oferta/(?:praca/)?([^/?#]+?)-CID\d", url) or re.search(r"pracuj\.pl/praca/([^/?#,]+),oferta,", url)
+    if m:
+        return m.group(1).replace("-", " ").capitalize()
+    return urllib.parse.urlsplit(url).netloc or url
+
+
+def tracked_keyboard(offer_id, url, open_rows=None):
+    """Кнопки под вакансией, которая уже в трекере (open_rows — ряды «Описание / Открыть»)."""
+    return (open_rows or [[{"text": f"Открыть на {site_name(url)}", "url": url}]]) + [
+        [{"text": "✅ В откликах", "callback_data": f"app:o:{offer_id}"}],
+    ]
+
+
+def list_tok(page, kind):
+    """Страница списка в callback_data: «3» — «Все», «3j» — «Джун»."""
+    return f"{page}j" if kind == "junior" else str(page)
+
+
+def parse_tok(tok):
+    return max(0, int(tok.rstrip("j") or 0)), ("junior" if tok.endswith("j") else "all")
+
+
+def apps_view(store, chat_id, page, kind="all"):
+    """Список откликов: kind='all' — все, 'junior' — на IT-вакансии."""
+    title = "Отклики: джун" if kind == "junior" else "Отклики: все"
+    total, rows = store.list_apps(chat_id, page * HISTORY_PAGE, HISTORY_PAGE, kind)
+    if not total:
+        return f"<b>{title}</b>\n\nПока пусто.", [BACK_APPS]
+    pages = (total + HISTORY_PAGE - 1) // HISTORY_PAGE
+    if not rows:  # страница опустела после удаления
+        return apps_view(store, chat_id, pages - 1, kind)
+    counts = store.app_counts(chat_id, kind)
+    summary = " · ".join(f"{APP_STATUSES[s]} {counts[s]}" for s in APP_ORDER if counts.get(s))
+    lines = [f"<b>{title}</b> · {total}" + (f" · стр. {page + 1}/{pages}" if pages > 1 else ""), summary]
+    kb, last = [], None
+    for i, a in enumerate(rows, start=page * HISTORY_PAGE + 1):
+        if a["status"] != last:
+            lines.append(f"\n<b>{APP_STATUSES[a['status']]}</b>")
+            last = a["status"]
+        lines.append(f'{i}. <a href="{html.escape(a["url"])}">{html.escape(a["title"])}</a> · {fmt_date(a["updated_ts"])}')
+        kb.append([{"text": f"{i}. {short(a['title'], 40)}",
+                    "callback_data": f"app:v:{a['offer_id']}:{list_tok(page, kind)}"}])
+    nav = []
+    if page > 0:
+        nav.append({"text": "‹ Назад", "callback_data": f"apps:{list_tok(page - 1, kind)}"})
+    if page < pages - 1:
+        nav.append({"text": "Дальше ›", "callback_data": f"apps:{list_tok(page + 1, kind)}"})
+    return "\n".join(lines), kb + ([nav] if nav else []) + [BACK_APPS]
+
+
+def app_card(app, page, footer=""):
+    """page — страница списка, откуда открыли карточку (как в list_tok)."""
+    oid = app["offer_id"]
+    dates = f"Добавлено {fmt_date(app['created_ts'])}"
+    if fmt_date(app["updated_ts"]) != fmt_date(app["created_ts"]):
+        dates += f" · изменено {fmt_date(app['updated_ts'])}"
+    lines = [
+        f"<b>{html.escape(app['title'])}</b>\n",
+        f"Статус: <b>{APP_STATUSES[app['status']]}</b>",
+        dates,
+    ]
+    if app["note"]:
+        lines.append(f"\n<i>{html.escape(app['note'])}</i>")
+    kb, row = [], []
+    for s, label in APP_STATUSES.items():
+        if s == "hidden":
+            continue
+        text = f"✅ {label}" if s == app["status"] else label
+        row.append({"text": text, "callback_data": f"app:s:{oid}:{s}:{page}"})
+        if len(row) == 2:
+            kb.append(row)
+            row = []
+    kb.append([
+        {"text": "Заметка", "callback_data": f"app:n:{oid}:{page}"},
+        {"text": "Удалить", "callback_data": f"app:d:{oid}:{page}"},
+    ])
+    kb.append([{"text": "Открыть вакансию", "url": app["url"]}])
+    back = "‹ Отклики: джун" if str(page).endswith("j") else "‹ Отклики: все"
+    kb.append([{"text": back, "callback_data": f"apps:{page}"}])
+    return "\n".join(lines) + footer, kb
+
+
+RX_URL = re.compile(r"^https?://[^\s<>\"]+$")
+
+ADD_HELP = "<code>/add ссылка название</code>"
+
+
+CLEAR_CONFIRM = "<b>Очистить чат?</b>"
+CLEAR_KB = [[{"text": "Да, очистить", "callback_data": "clear:yes"}], BACK]
+
+
+HELP = (
+    "<b>Бот вакансий</b>\n\n"
+    "/settings — настройки\n"
+    "/my — мои отклики\n"
+    "/junior — джун-вакансии в IT\n"
+    "/add — добавить отклик\n"
+    "/status — статус\n"
+    "/pause — остановить всё\n"
+    "/resume — запуск"
+)
+
+
+class Bot:
+    def __init__(self, tg, store):
+        self.tg = tg
+        self.store = store
+        self.offset = None
+        self.searching = set()  # чаты, где сейчас идёт поиск
+        # Ждём текст от пользователя: chat_id -> ("note", offer_id, id карточки, страница списка)
+        # или ("ai", поле из AI_FIELDS, id окна)
+        self.awaiting = {}
+        self.denied = {}  # чужой пользователь -> когда ему ответили
+
+    # ---- доступ ----
+    def allowed(self, user):
+        return str((user or {}).get("id")) in ALLOWED_USERS
+
+    def chat_allowed(self, chat_id):
+        """Убранному из ALLOWED_USERS ничего не шлём. В личке id чата = id пользователя, группы — меньше нуля."""
+        return chat_id < 0 or str(chat_id) in ALLOWED_USERS
+
+    def deny(self, chat_id, user):
+        """Чужим отвечаем не чаще раза в час, чтобы поток их сообщений не тормозил бота."""
+        uid, now = (user or {}).get("id"), time.time()
+        if now - self.denied.get(uid, 0) < 3600:
+            return
+        if len(self.denied) > 1000:
+            self.denied.clear()
+        self.denied[uid] = now
+        self.tg.send(chat_id, NO_ACCESS if ALLOWED_USERS else f"Твой ID: <code>{uid}</code>")
+
+    def say(self, chat_id, text, keyboard=None):
+        """Отправляет сообщение и запоминает его, чтобы потом можно было очистить чат."""
+        res = self.tg.send(chat_id, text, keyboard)
+        if res and res.get("message_id"):
+            self.store.add_msg(chat_id, res["message_id"])
+        return res
+
+    # ---- входящие ----
+    def handle_update(self, upd):
+        if "message" in upd:
+            self.on_message(upd["message"])
+        elif "callback_query" in upd:
+            self.on_callback(upd["callback_query"])
+
+    def on_message(self, msg):
+        text = (msg.get("text") or "").strip()
+        chat_id = msg["chat"]["id"]
+        is_cmd = text.startswith("/")
+        # доступ проверяем до того, как что-либо сохранить (в том числе заметку)
+        if not self.allowed(msg.get("from")):
+            self.deny(chat_id, msg.get("from"))
+            return
+        if not is_cmd and (not text or chat_id not in self.awaiting):
+            return
+        if msg["chat"].get("type") == "private":
+            # в личке бот может удалить и сообщения пользователя (в группах — только свои)
+            self.store.add_msg(chat_id, msg["message_id"])
+        if not is_cmd:
+            kind, *args = self.awaiting.pop(chat_id)
+            if kind == "note":
+                self.save_note(chat_id, text, *args)
+            else:  # проверка ключа идёт по сети — не держим остальные кнопки
+                threading.Thread(target=self.save_ai, daemon=True,
+                                 args=(chat_id, msg.get("message_id"), text, *args)).start()
+            return
+        self.awaiting.pop(chat_id, None)  # любая команда отменяет ввод
+        cmd = text.split()[0].split("@")[0].lower()
+        chat = self.store.get_chat(chat_id)
+
+        if cmd in ("/start", "/help"):
+            self.say(chat_id, HELP)
+            self.say(chat_id, settings_text(chat), settings_keyboard(chat))
+        elif cmd in ("/settings", "/resume"):  # что запускать — выбирают кнопками
+            self.say(chat_id, settings_text(chat), settings_keyboard(chat))
+        elif cmd == "/status":
+            parts = (settings_text(chat), junior_view(chat)[0], general_view(chat)[0],
+                     f"Отправлено: <b>{chat['sent_total']}</b>")
+            self.say(chat_id, "\n\n".join(parts))
+        elif cmd == "/pause":
+            self.store.update_chat(chat_id, reset_baseline=False, active=0, it_active=0)
+            self.say(chat_id, "🔴 На паузе.")
+        elif cmd == "/my":
+            self.say(chat_id, *apps_view(self.store, chat_id, 0))
+        elif cmd == "/junior":
+            if chat_id in self.searching:
+                self.say(chat_id, "Поиск уже идёт, подождите")
+            else:
+                self.start_junior(chat_id)
+        elif cmd == "/add":
+            self.add_manual(chat_id, text)
+        elif cmd == "/cancel":
+            self.say(chat_id, "Отменено.")
+        else:
+            self.say(chat_id, "Неизвестная команда.\n\n" + HELP)
+
+    def on_callback(self, cq):
+        msg = cq.get("message") or {}
+        chat_id = (msg.get("chat") or {}).get("id")
+        data = cq.get("data", "")
+        if chat_id is None:
+            return
+        if not self.allowed(cq.get("from")):
+            self.tg.call("answerCallbackQuery", callback_query_id=cq["id"], text=NO_ACCESS)
+            return
+
+        chat = self.store.get_chat(chat_id)
+        message_id = msg.get("message_id")
+        answer = lambda note=None: self.tg.call("answerCallbackQuery", callback_query_id=cq["id"], text=note)
+
+        if data.startswith(("app", "rem:")):
+            self.on_tracker(cq, chat_id, message_id, data, answer)
+            return
+        # перевод, Gemini и загрузка с Pracuj идут секундами — не держим остальные кнопки
+        if data.startswith("desc:"):
+            threading.Thread(target=self.on_description, daemon=True,
+                             args=(msg, chat_id, message_id, data.split(":", 1)[1], answer)).start()
+            return
+        if data.startswith("expl:"):
+            threading.Thread(target=self.on_explain, daemon=True,
+                             args=(msg, chat_id, message_id, int(data.split(":", 1)[1]), answer)).start()
+            return
+
+        self.awaiting.pop(chat_id, None)  # ушли на другой экран — ввод отменён
+
+        # ---- экраны поверх меню: история, поиск, очистка ----
+        if data.startswith("hist:"):
+            answer()
+            page = max(0, int(data.split(":", 1)[1] or 0))
+            self.tg.edit(chat_id, message_id, *history_view(self.store, chat_id, page))
+            return
+        if data in ("jset", "jcity", "analyst") or data.startswith("jsite:"):
+            note = None
+            if data in ("jcity", "analyst"):
+                field = "junior_city" if data == "jcity" else data
+                self.store.update_chat(chat_id, reset_baseline=False, reset_it=True, **{field: 0 if chat[field] else 1})
+            elif data.startswith("jsite:"):
+                key = data.split(":", 1)[1]
+                if key in JUNIOR_SITES:
+                    sites = chat["junior_sites"]
+                    sites = [x for x in sites if x != key] if key in sites else sites + [key]
+                    self.store.update_chat(chat_id, reset_baseline=False, reset_it=True, junior_sites=sites)
+                    if not sites and chat["it_active"]:
+                        self.store.update_chat(chat_id, reset_baseline=False, it_active=0)
+                        note = "Сайты не выбраны — IT на паузе"
+            answer(note)
+            self.tg.edit(chat_id, message_id, *junior_view(self.store.get_chat(chat_id)))
+            return
+        if data == "jlvls" or data.startswith("jlvl:"):
+            key, levels = data.partition(":")[2], chat["junior_levels"]
+            if key in JUNIOR_LEVELS:
+                levels = [x for x in levels if x != key] if key in levels else levels + [key]
+                self.store.update_chat(chat_id, reset_baseline=False, reset_it=True, junior_levels=levels)
+            answer()
+            self.tg.edit(chat_id, message_id, *levels_view(levels, JUNIOR_LEVELS, "jlvl", BACK_IT))
+            return
+        if data == "set":
+            answer()
+            self.tg.edit(chat_id, message_id, *SET_VIEW)
+            return
+        if data == "ai" or data.startswith(("ai:", "aidel:")):
+            action, _, field = data.partition(":")
+            if action == "ai" and field in AI_FIELDS:
+                if chat_id < 0:
+                    return answer("Только в личном чате с ботом")  # в группе ключ увидят все
+                answer()
+                self.awaiting[chat_id] = ("ai", field, message_id)
+                self.tg.edit(chat_id, message_id, *ai_edit_view(chat, field))
+                return
+            if action == "aidel" and field in AI_FIELDS:
+                self.store.update_chat(chat_id, reset_baseline=False, **{field: ""})
+            answer()
+            self.tg.edit(chat_id, message_id, *ai_view(self.store.get_chat(chat_id)))
+            return
+        if data == "myapps":
+            answer()
+            self.tg.edit(chat_id, message_id, *MYAPPS_VIEW)
+            return
+        if data in ("gen", "phone"):
+            if data == "phone":
+                self.store.update_chat(chat_id, phone_only=0 if chat["phone_only"] else 1)
+            answer()
+            self.tg.edit(chat_id, message_id, *general_view(self.store.get_chat(chat_id)))
+            return
+        if data == "lvls" or data.startswith("lvl:"):
+            key = data.partition(":")[2]
+            if key in LEVELS:
+                levels = chat["levels"]
+                levels = [x for x in levels if x != key] if key in levels else levels + [key]
+                self.store.update_chat(chat_id, levels=levels)
+            answer()
+            self.tg.edit(chat_id, message_id, *levels_view(self.store.get_chat(chat_id)["levels"]))
+            return
+        if data == "junior":
+            if not chat["junior_sites"]:
+                return answer(not_ready(chat, it=True))
+            if chat_id in self.searching:
+                return answer("Поиск уже идёт, подождите")
+            answer("Ищу джун-вакансии…")
+            self.start_junior(chat_id)
+            return
+        if data == "search":
+            answer()
+            self.tg.edit(chat_id, message_id, *search_view(chat))
+            return
+        if data == "noop":
+            return answer()
+        if data == "srcs":
+            answer()
+            self.tg.edit(chat_id, message_id, *sources_view(chat))
+            return
+        if data.startswith("src:"):
+            key = data.split(":", 1)[1]
+            note = None
+            if key in MAIN_SITES:
+                srcs = [s for s in chat["sources"] if s != key] if key in chat["sources"] else chat["sources"] + [key]
+                self.store.update_chat(chat_id, sources=srcs)
+                if not srcs and chat["active"]:
+                    self.store.update_chat(chat_id, reset_baseline=False, active=0)
+                    note = "Сайты не выбраны — другая работа на паузе"
+            answer(note)
+            self.tg.edit(chat_id, message_id, *sources_view(self.store.get_chat(chat_id)))
+            return
+        if data == "cats":
+            answer()
+            self.tg.edit(chat_id, message_id, *categories_view(chat))
+            return
+        if data.startswith("cat:"):
+            key = data.split(":", 1)[1]
+            cats = list(chat["categories"])
+            if key == "all":
+                cats = [] if "all" in cats else ["all"]
+            elif key in CATEGORIES:
+                cats = [c for c in cats if c != "all"]
+                cats = [c for c in cats if c != key] if key in cats else cats + [key]
+            self.store.update_chat(chat_id, categories=cats)
+            note = None
+            if not cats and chat["active"]:
+                self.store.update_chat(chat_id, reset_baseline=False, active=0)
+                note = "Категории не выбраны — другая работа на паузе"
+            answer(note)
+            self.tg.edit(chat_id, message_id, *categories_view(self.store.get_chat(chat_id)))
+            return
+        if data == "reqs":
+            answer()
+            self.tg.edit(chat_id, message_id, *reqs_view(chat))
+            return
+        if data.startswith("req:"):
+            key = data.split(":", 1)[1]
+            if key in REQUIREMENTS:
+                reqs = list(chat["block_reqs"])
+                reqs = [r for r in reqs if r != key] if key in reqs else reqs + [key]
+                # фильтр касается только новых вакансий — базовую линию не сбрасываем
+                self.store.update_chat(chat_id, reset_baseline=False, block_reqs=reqs)
+                chat = self.store.get_chat(chat_id)
+            answer()
+            self.tg.edit(chat_id, message_id, *reqs_view(chat))
+            return
+        if data.startswith("find:"):
+            key = data.split(":", 1)[1]
+            if key not in CATEGORIES:
+                return answer()
+            if chat_id in self.searching:
+                return answer("Поиск уже идёт, подождите")
+            if not chat["sources"]:
+                return answer("Сначала выберите сайт")
+            answer(f"Ищу: {CATEGORIES[key][0]}…")
+            self.tg.edit(chat_id, message_id, settings_text(chat), settings_keyboard(chat))
+            self.searching.add(chat_id)
+            threading.Thread(target=self.run_search, args=(chat_id, key), daemon=True).start()
+            return
+        if data == "clear":
+            answer()
+            self.tg.edit(chat_id, message_id, CLEAR_CONFIRM, CLEAR_KB)
+            return
+        if data == "clear:yes":
+            answer("Очищаю…")
+            self.clear_chat(chat_id, message_id)
+            return
+        if data == "menu":
+            answer()
+            self.tg.edit(chat_id, message_id, settings_text(chat), settings_keyboard(chat))
+            return
+
+        note = None
+        if data.startswith("city:"):
+            city = data.split(":", 1)[1]
+            if city in CITIES and city != chat["city"]:
+                self.store.update_chat(chat_id, reset_it=True, city=city)
+                note = f"Город: {CITIES[city]['name']}"
+        elif data in ("toggle", "ittoggle"):
+            it = data == "ittoggle"
+            field, name = ("it_active", "IT") if it else ("active", "Другая работа")
+            if chat[field]:
+                self.store.update_chat(chat_id, reset_baseline=False, **{field: 0})
+                note = f"{name}: пауза"
+            elif not_ready(chat, it):
+                note = not_ready(chat, it)
+            else:
+                self.store.update_chat(chat_id, reset_baseline=not it, reset_it=it, **{field: 1})
+                note = f"{name}: запущено"
+
+        answer(note)
+        chat = self.store.get_chat(chat_id)
+        self.tg.edit(chat_id, message_id, settings_text(chat), settings_keyboard(chat))
+
+    # ---- кнопка «Описание» ----
+    def send_offer(self, chat_id, offer):
+        # у Pracuj в выдаче только краткое описание — полное загрузим при нажатии «Описание»
+        text = description_text(offer) if offer.get("source") != "pracuj" else ""
+        if text:
+            self.store.save_desc(offer["id"], text)
+        return self.say(chat_id, *format_offer(offer))
+
+    def on_description(self, msg, chat_id, message_id, arg, answer):
+        if arg == "back":  # «Прочитал» — возвращаем вакансию как была
+            original = self.store.pop_view(chat_id, message_id)
+            if not original:
+                return answer("Исходный вид не сохранился")
+            answer()
+            self.tg.call(
+                "editMessageText", chat_id=chat_id, message_id=message_id,
+                text=original["text"], entities=original.get("entities"),
+                link_preview_options={"is_disabled": True},
+                reply_markup=original.get("reply_markup"),
+            )
+            return
+
+        oid = int(arg)
+        desc = self.load_desc(msg, oid)
+        if not desc:
+            return answer(f"Описание не загрузилось, откройте на {site_name(offer_from_message(msg)[1])}")
+        translated = True
+        if not desc["ru"]:
+            answer("Перевожу…")
+            try:
+                desc["ru"] = translate_ru(desc["text"])
+                self.store.set_desc_ru(desc["offer_id"], desc["ru"])
+            except Exception as e:
+                log.warning("Перевод %s ошибка: %s", desc["offer_id"], e)
+                translated = False
+        else:
+            answer()
+        title, url = offer_from_message(msg)
+        self.store.save_view(chat_id, message_id, {
+            "text": msg.get("text") or "",
+            "entities": msg.get("entities"),
+            "reply_markup": msg.get("reply_markup"),
+        })
+        self.tg.edit(chat_id, message_id, *desc_view(title, url, desc["ru"] if translated else desc["text"], translated))
+
+    def load_desc(self, msg, oid):
+        """Описание из базы; у Pracuj и сайтов «Джун» при первом нажатии загружаем со страницы вакансии."""
+        desc = self.store.get_desc(oid)
+        url = offer_from_message(msg)[1]
+        if not desc and oid >= PRACUJ_ID_BASE and is_job_page(url):
+            try:
+                text = fetch_pracuj_description(url) if oid < 2 * PRACUJ_ID_BASE else fetch_job_posting(url)[0]
+            except Exception as e:
+                log.warning("Описание %s ошибка: %s", oid, e)
+                text = ""
+            if text:
+                self.store.save_desc(oid, text)
+                desc = self.store.get_desc(oid)
+        return desc
+
+    # ---- кнопка «Объяснение» (Gemini) ----
+    def on_explain(self, msg, chat_id, message_id, oid, answer):
+        chat = self.store.get_chat(chat_id)
+        if not chat["gemini_key"]:
+            if chat_id < 0:
+                return answer("Только в личном чате с ботом")
+            answer()
+            self.ask_ai(chat, "gemini_key")
+            return
+        title, url = offer_from_message(msg)
+        desc = self.load_desc(msg, oid)
+        if not desc:
+            return answer(f"Описание не загрузилось, откройте на {site_name(url)}")
+        text = self.store.get_explain(chat_id, oid)
+        if not text:
+            try:
+                text = explain_ru(msg.get("text") or title, desc["text"], chat)
+            except urllib.error.HTTPError as e:
+                log.warning("Gemini %s ошибка: %s", oid, e)
+                if e.code in (400, 401, 403):
+                    return answer("Ключ не подошёл: Настройки → Gemini")
+                return answer("Лимит Gemini исчерпан, попробуйте позже" if e.code == 429
+                              else f"Gemini не ответил ({e.code})")
+            except Exception as e:
+                log.warning("Gemini %s ошибка: %s", oid, e)
+                return answer("Gemini не ответил, попробуйте позже")
+            if not text:
+                return answer("Gemini вернул пустой ответ")
+            self.store.save_explain(chat_id, oid, text)
+        answer()
+        self.store.save_view(chat_id, message_id, {
+            "text": msg.get("text") or "",
+            "entities": msg.get("entities"),
+            "reply_markup": msg.get("reply_markup"),
+        })
+        self.tg.edit(chat_id, message_id, *desc_view(title, url, text))
+
+    # ---- окно «Gemini» ----
+    def ask_ai(self, chat, field, error=""):
+        """Просит ввести поле новым сообщением и ждёт ответ."""
+        res = self.say(chat["chat_id"], *ai_edit_view(chat, field, error))
+        if res:
+            self.awaiting[chat["chat_id"]] = ("ai", field, res["message_id"])
+
+    def save_ai(self, chat_id, message_id, text, field, window_id):
+        limit, error = AI_FIELDS[field][1], None
+        if field == "gemini_key":
+            # ключ в переписке не оставляем
+            deleted = self.tg.call("deleteMessage", chat_id=chat_id, message_id=message_id)
+            error = check_gemini_key(text)
+            if not deleted:
+                self.say(chat_id, "Удалите своё сообщение с ключом: у бота не вышло.")
+        elif len(text) > limit:
+            error = f"Слишком длинно: {len(text)} знаков, можно до {limit}."
+        if not error:
+            self.store.update_chat(chat_id, reset_baseline=False, **{field: text})
+        chat = self.store.get_chat(chat_id)
+        # старое окно заменяем свежим под сообщением пользователя
+        self.tg.call("deleteMessage", chat_id=chat_id, message_id=window_id)
+        if error:
+            self.ask_ai(chat, field, error)
+        else:
+            self.say(chat_id, *ai_view(chat))
+
+    # ---- трекер откликов ----
+    def on_tracker(self, cq, chat_id, message_id, data, answer):
+        """Кнопки трекера:
+        apps:<стр>                      — список (стр. «3» — все, «3j» — джун)
+        app:add:<id> / app:hide:<id>    — под вакансией: «Откликнулся» / «Не интересно»
+        app:o:<id>                      — открыть карточку новым сообщением
+        app:v|n|d|D:<id>:<стр>          — карточка / заметка / удалить? / удалить
+        app:s:<id>:<статус>:<стр>       — сменить статус
+        rem:<replied|snooze|close>:<id> — кнопки напоминания
+        """
+        parts = data.split(":")
+        if parts[0] == "apps":
+            answer()
+            self.awaiting.pop(chat_id, None)
+            # apps:0:j — кнопки старых сообщений
+            self.tg.edit(chat_id, message_id, *apps_view(self.store, chat_id, *parse_tok("".join(parts[1:]))))
+            return
+        if parts[0] == "rem":
+            self.on_reminder(chat_id, message_id, parts[1], int(parts[2]), answer)
+            return
+
+        action, oid, rest = parts[1], int(parts[2]), parts[3:]
+        page = rest[-1] if rest else "0"  # страница списка, откуда открыта карточка
+        app = self.store.get_app(chat_id, oid)
+
+        if action == "add":
+            title, url = offer_from_message(cq.get("message") or {})
+            if app and app["status"] != "hidden":
+                answer("Уже в откликах")
+            else:
+                kind = "junior" if oid in self.store.junior_ids(chat_id) else "main"
+                self.store.add_app(chat_id, oid, title, url, kind=kind)
+                answer("Добавлено в отклики")
+            if not self.tg.call("deleteMessage", chat_id=chat_id, message_id=message_id):
+                # старше 48 ч удалить нельзя — оставляем вакансию с отметкой
+                rows = ((cq.get("message") or {}).get("reply_markup") or {}).get("inline_keyboard") or []
+                self.tg.edit_markup(chat_id, message_id, tracked_keyboard(oid, url, rows[:-1]))
+            return
+        if action == "hide":
+            if app and app["status"] != "hidden":
+                return answer("Вакансия в откликах")
+            title, url = offer_from_message(cq.get("message") or {})
+            kind = "junior" if oid in self.store.junior_ids(chat_id) else "main"
+            self.store.add_app(chat_id, oid, title, url, status="hidden", kind=kind)
+            if self.tg.call("deleteMessage", chat_id=chat_id, message_id=message_id):
+                answer("Скрыто")
+            else:  # старше 48 ч удалить нельзя — просто убираем кнопки
+                self.tg.edit_markup(chat_id, message_id, [[{"text": f"Открыть на {site_name(url)}", "url": url}]])
+                answer("Скрыто")
+            return
+
+        if not app or app["status"] == "hidden":
+            answer("Вакансии уже нет в откликах")
+            if action != "o":
+                self.tg.edit(chat_id, message_id, *apps_view(self.store, chat_id, *parse_tok(page)))
+            return
+
+        if action == "o":
+            answer()
+            self.say(chat_id, *app_card(app, 0))
+        elif action == "v":
+            answer()
+            self.awaiting.pop(chat_id, None)
+            self.tg.edit(chat_id, message_id, *app_card(app, page))
+        elif action == "s":
+            status = rest[0]
+            if status in APP_STATUSES and status != "hidden" and status != app["status"]:
+                self.store.set_app(chat_id, oid, status=status, updated_ts=time.time(), reminded_ts=0)
+                app = self.store.get_app(chat_id, oid)
+                answer(f"Статус: {APP_STATUSES[status]}")
+            else:
+                answer()
+            self.tg.edit(chat_id, message_id, *app_card(app, page))
+        elif action == "n":
+            answer()
+            self.awaiting[chat_id] = ("note", oid, message_id, page)
+            footer = "\n\n<b>Отправьте текст заметки.</b>"
+            self.tg.edit(chat_id, message_id, app_card(app, page, footer)[0],
+                         [[{"text": "Отмена", "callback_data": f"app:v:{oid}:{page}"}]])
+        elif action == "d":
+            answer()
+            self.tg.edit(chat_id, message_id, app_card(app, page, "\n\n<b>Удалить?</b>")[0], [
+                [{"text": "Да, удалить", "callback_data": f"app:D:{oid}:{page}"}],
+                [{"text": "Нет", "callback_data": f"app:v:{oid}:{page}"}],
+            ])
+        elif action == "D":
+            self.store.delete_app(chat_id, oid)
+            answer("Удалено")
+            self.tg.edit(chat_id, message_id, *apps_view(self.store, chat_id, *parse_tok(page)))
+        else:
+            answer()
+
+    def on_reminder(self, chat_id, message_id, action, oid, answer):
+        app = self.store.get_app(chat_id, oid)
+        if not app or app["status"] == "hidden":
+            answer("Вакансии уже нет в откликах")
+            self.tg.edit(chat_id, message_id, "Вакансия удалена из откликов.")
+            return
+        if action == "replied":
+            self.store.set_app(chat_id, oid, status="replied", updated_ts=time.time(), reminded_ts=0)
+            result = APP_STATUSES["replied"]
+        elif action == "close":
+            self.store.set_app(chat_id, oid, status="no_answer", updated_ts=time.time(), reminded_ts=0)
+            result = APP_STATUSES["no_answer"]
+        else:
+            self.store.set_app(chat_id, oid, reminded_ts=time.time())
+            result = f"Напомню через {REMIND_AFTER // 86400} дн."
+        answer(result)
+        self.tg.edit(chat_id, message_id, f"<b>{html.escape(app['title'])}</b>\n{result}",
+                     [[{"text": "Открыть", "callback_data": f"app:v:{oid}:0"}]])
+
+    def save_note(self, chat_id, text, oid, card_id, page):
+        if not self.store.get_app(chat_id, oid):
+            return
+        self.store.set_app(chat_id, oid, note=text[:NOTE_MAX])
+        # карточку с подсказкой «напишите заметку» заменяем свежей под сообщением пользователя
+        self.tg.call("deleteMessage", chat_id=chat_id, message_id=card_id)
+        self.say(chat_id, *app_card(self.store.get_app(chat_id, oid), page))
+
+    def add_manual(self, chat_id, text):
+        args = text.split(maxsplit=2)[1:]
+        if not args or not RX_URL.match(args[0]):
+            self.say(chat_id, ADD_HELP)
+            return
+        url = args[0]
+        title = short(args[1].strip() if len(args) > 1 else title_from_url(url), 200)
+        oid = self.store.next_manual_id(chat_id)
+        self.store.add_app(chat_id, oid, title, url)
+        self.say(chat_id, *app_card(self.store.get_app(chat_id, oid), 0))
+
+    def send_reminders(self):
+        now = time.time()
+        for app in self.store.due_reminders(now - REMIND_AFTER):
+            if not self.chat_allowed(app["chat_id"]):
+                continue
+            days = int((now - app["updated_ts"]) // 86400)
+            oid = app["offer_id"]
+            text = (
+                f"<b>Нет ответа {days} дн.</b>\n\n"
+                f'<a href="{html.escape(app["url"])}">{html.escape(app["title"])}</a>'
+            )
+            kb = [
+                [{"text": "Ответили", "callback_data": f"rem:replied:{oid}"},
+                 {"text": "Закрыть", "callback_data": f"rem:close:{oid}"}],
+                [{"text": "Напомнить позже", "callback_data": f"rem:snooze:{oid}"}],
+            ]
+            # отмечаем до отправки: при ошибке не будем слать напоминание каждый час
+            self.store.set_app(app["chat_id"], oid, reminded_ts=now)
+            self.say(app["chat_id"], text, kb)
+            time.sleep(1.1)
+
+    # ---- кнопки «Очистить» и «Поиск» ----
+    def clear_chat(self, chat_id, menu_message_id):
+        ids = set(self.store.pop_msgs(chat_id))
+        if menu_message_id:
+            ids.add(menu_message_id)
+        ids = sorted(ids)
+        for i in range(0, len(ids), 100):  # deleteMessages принимает до 100 id за раз
+            self.tg.call("deleteMessages", chat_id=chat_id, message_ids=ids[i:i + 100])
+        log.info("Чат %s: очищено %d сообщений", chat_id, len(ids))
+        chat = self.store.get_chat(chat_id)
+        self.say(chat_id, settings_text(chat), settings_keyboard(chat))
+
+    def run_search(self, chat_id, key, fetch=None):
+        fetch = fetch or fetch_feed
+        try:
+            chat = self.store.get_chat(chat_id)
+            offers, failed = {}, set()
+
+            def load(feed):
+                # OLX и Pracuj сортируют выдачу по «поднятию», а не по дате публикации: на первой
+                # странице много старых поднятых объявлений, поэтому смотрим несколько страниц
+                source, query, levels = feed
+                ads = []
+                try:
+                    for page in range(1, SEARCH_PAGES + 1):
+                        part, total_pages = fetch(source, query, chat["city"], page, levels)
+                        ads += part
+                        if page >= total_pages:
+                            break
+                        time.sleep(0.5)
+                except Exception as e:
+                    log.warning("Поиск %s/%s/%s ошибка: %s", chat_id, source, key, e)
+                    failed.add(SOURCES[source])
+                return ads
+
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                for ads in pool.map(load, chat_feeds(chat, [key])):
+                    offers.update((o["id"], o) for o in ads)
+            if failed and not offers:
+                raise RuntimeError("ни один сайт не ответил")
+            tracked = self.store.app_ids(chat_id)  # уже в трекере или «Не интересно»
+            found = [o for o in offers.values() if o["id"] not in tracked and offer_matches(o, chat)]
+            fill_dates([o for o in found if not o.get("createdTime")][:10])
+            found.sort(key=lambda o: parse_time(o.get("createdTime")), reverse=True)
+            found = pick(dedup(found), SEARCH_COUNT, blocked_reqs(chat))
+
+            city = CITIES[chat["city"]]["name"]
+            head = " · ".join(x for x in (CATEGORIES[key][0], city, levels_summary(chat["levels"])) if x)
+            if failed:
+                head += f"\nНе ответил: {', '.join(sorted(failed))}"
+            if not found:
+                self.say(chat_id, f"{head}\nНичего не нашлось.")
+                return
+            self.say(chat_id, f"<b>Свежие вакансии</b>\n{head}")
+            for o in found:
+                self.send_offer(chat_id, o)
+                time.sleep(BURST_PAUSE)
+        except Exception as e:
+            log.warning("Поиск %s/%s ошибка: %s", chat_id, key, e)
+            self.say(chat_id, "Не удалось получить вакансии. Попробуйте позже.")
+        finally:
+            self.searching.discard(chat_id)
+
+    def start_junior(self, chat_id):
+        self.searching.add(chat_id)
+        threading.Thread(target=self.run_junior, args=(chat_id,), daemon=True).start()
+
+    def run_junior(self, chat_id, feeds=None, posting=None):
+        """Кнопка «Джун»: 5 самых свежих IT-вакансий выбранных уровней со всех сайтов,
+        которые ещё не присылали и нет в откликах."""
+        posting = posting or fetch_job_posting
+        try:
+            chat = self.store.get_chat(chat_id)
+            if not chat["junior_sites"]:
+                self.say(chat_id, not_ready(chat, it=True))
+                return
+            feeds = feeds or junior_feeds(chat["city"] if chat["junior_city"] else None,
+                                          chat["junior_sites"], chat["junior_levels"], chat["analyst"])
+            offers, failed = {}, set()
+
+            def load(feed):
+                try:
+                    return feed[0], feed[1]()
+                except Exception as e:
+                    log.warning("Джун %s ошибка: %s", feed[0], e)
+                    return feed[0], None
+
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                for site, ads in pool.map(load, feeds):
+                    if ads is None:
+                        failed.add(site)
+                    for o in ads or []:
+                        offers[o["id"]] = o
+            if failed and not offers:
+                raise RuntimeError("ни один сайт не ответил")
+
+            skip = self.store.sent_ids(chat_id)
+            cands = [o for o in offers.values() if o["id"] not in skip and it_matches(o, chat)]
+
+            fill_dates([o for o in cands if not o.get("createdTime")][:10], posting)
+            cands.sort(key=lambda o: parse_time(o.get("createdTime")), reverse=True)
+            # одна вакансия бывает на нескольких сайтах и в нескольких городах — оставляем первую
+            # копии помечаем присланными вместе с оригиналом, чтобы не пришли в следующий раз
+            uniq, copies = [], {}
+            for o in cands:
+                key = (re.sub(r"\W+", " ", o["title"].lower()).strip(),
+                       re.sub(r"\W+", " ", (o.get("company") or "").lower()).strip())
+                if key not in copies:
+                    copies[key] = []
+                    uniq.append(o)
+                copies[key].append(o["id"])
+                o["copies"] = copies[key]
+            found = pick(uniq, JUNIOR_COUNT, blocked_reqs(chat, "junior_levels"), posting)
+            # описание с сайтов «Джун» — со страницы вакансии (у Pracuj загрузится по кнопке)
+            fill_dates([o for o in found if o.get("source") in BOARDS and not o.get("description")], posting)
+
+            where = f"{CITIES[chat['city']]['name']} + удалёнка" if chat["junior_city"] else "вся Польша"
+            head = " · ".join(x for x in ("Аналитики" if chat["analyst"] else "IT", where,
+                                          levels_summary(chat["junior_levels"], JUNIOR_LEVELS)) if x)
+            if failed:
+                head += f"\nНе ответил: {', '.join(sorted(failed))}"
+            if not found:
+                self.say(chat_id, f"<b>Джун</b>\n{head}\nНовых нет.")
+                return
+            self.say(chat_id, f"<b>Джун</b>\n{head}")
+            for o in found:
+                if self.send_offer(chat_id, o) is not None:
+                    for oid in o["copies"]:
+                        self.store.add_junior(chat_id, oid)
+                time.sleep(BURST_PAUSE)
+        except Exception as e:
+            log.warning("Джун %s ошибка: %s", chat_id, e)
+            self.say(chat_id, "Не удалось получить вакансии. Попробуйте позже.")
+        finally:
+            self.searching.discard(chat_id)
+
+    def poll_updates(self):
+        while True:
+            updates = self.tg.call(
+                "getUpdates", http_timeout=70, timeout=50, offset=self.offset,
+                allowed_updates=["message", "callback_query"],
+            )
+            if updates is None:
+                time.sleep(3)
+                continue
+            for upd in updates:
+                self.offset = upd["update_id"] + 1
+                try:
+                    self.handle_update(upd)
+                except Exception:
+                    log.exception("Ошибка обработки update")
+
+    # ---- проверка сайтов ----
+    def check_once(self, fetch=fetch_feed):
+        """Рассылка «другая работа»."""
+        chats = [c for c in self.store.active_chats() if self.chat_allowed(c["chat_id"])]
+        if not chats:
+            return
+        # один и тот же запрос за цикл не повторяем, даже если чатов много
+        needed = {(c["city"], *feed) for c in chats for feed in chat_feeds(c, c["categories"])}
+        results = {}
+
+        def load(site):
+            for city, source, query, levels in needed:
+                if source != site:
+                    continue
+                try:
+                    results[(city, source, query, levels)] = fetch(source, query, city, levels=levels)[0]
+                except Exception as e:
+                    log.warning("%s %s/%s ошибка: %s", SOURCES[source], city, query, e)
+                    if isinstance(e, urllib.error.HTTPError) and e.code == 403:
+                        log.warning("%s вернул 403: сайт блокирует запросы с этого IP/клиента", SOURCES[source])
+                time.sleep(1)
+
+        # сайты — параллельно, страницы одного сайта — по очереди с паузой
+        with ThreadPoolExecutor(max_workers=len(SOURCES)) as pool:
+            list(pool.map(load, SOURCES))
+
+        for chat in chats:
+            if self.store.get_chat(chat["chat_id"]) != chat:
+                continue  # пока грузили, сменили настройки или нажали паузу — проверим в следующий раз
+            offers, failed = {}, False
+            for feed in chat_feeds(chat, chat["categories"]):
+                data = results.get((chat["city"], *feed))
+                if data is None:
+                    failed = True
+                    continue
+                for o in data:
+                    offers[o["id"]] = o
+            if failed and not offers:
+                continue
+            self.send_new(chat, offers)
+
+    def check_it(self, get_feeds=junior_feeds):
+        """Рассылка IT: сайты, уровни и город из «Настроек (IT)»."""
+        results = {}  # у чатов с одинаковыми настройками загрузка общая
+        for chat in self.store.active_chats(it=True):
+            if not self.chat_allowed(chat["chat_id"]) or not chat["junior_sites"]:
+                continue
+            key = (chat["city"] if chat["junior_city"] else None, tuple(chat["junior_sites"]),
+                   tuple(chat["junior_levels"]), bool(chat["analyst"]))
+            if key not in results:
+                results[key] = self.load_it(get_feeds(*key))
+            offers, failed = results[key]
+            if failed and not offers:
+                continue
+            if chat["chat_id"] in self.searching or self.store.get_chat(chat["chat_id"]) != chat:
+                continue  # идёт поиск или сменили настройки — проверим в следующий раз
+            self.send_new(chat, offers, it=True)
+
+    @staticmethod
+    def load_it(feeds):
+        """Вакансии из junior_feeds(): ({id: вакансия}, был ли сбой)."""
+        offers, failed = {}, []
+
+        def load(site):
+            for name, fn in feeds:
+                if name != site:
+                    continue
+                try:
+                    offers.update({o["id"]: o for o in fn()})
+                except Exception as e:
+                    log.warning("IT %s ошибка: %s", site, e)
+                    failed.append(site)
+                time.sleep(1)
+
+        # сайты — параллельно, страницы одного сайта — по очереди с паузой
+        with ThreadPoolExecutor(max_workers=len(JUNIOR_SITES)) as pool:
+            list(pool.map(load, JUNIOR_SITES.values()))
+        return offers, bool(failed)
+
+    def send_new(self, chat, offers, it=False):
+        """Присылает новое из загруженного {id: вакансия}. it — рассылка IT: свой старт и свои фильтры."""
+        chat_id, name = chat["chat_id"], "IT" if it else "другая работа"
+        base, since = ("it_base", "it_since") if it else ("needs_base", "since_ts")
+        matches, levels = (it_matches, "junior_levels") if it else (offer_matches, "levels")
+        if chat[base]:
+            # если какой-то сайт не ответил, его старые вакансии потом отсеет проверка даты
+            self.store.mark_seen(chat_id, list(offers), it)
+            self.store.update_chat(chat_id, reset_baseline=False, **{base: 0})
+            log.info("Чат %s, %s: базовая линия %d объявлений", chat_id, name, len(offers))
+            return
+
+        skip = self.store.seen_ids(chat_id, it) | self.store.sent_ids(chat_id)
+        fresh = [o for o in offers.values() if o["id"] not in skip]
+        undated = [o for o in fresh if not o.get("createdTime")]
+        fill_dates(undated)
+        day_only = {o["id"] for o in undated}  # известен только день — запас на сутки
+        # старое объявление, всплывшее из-за поднятия, не шлём
+        fresh = [o for o in fresh if not o.get("createdTime") or parse_time(o["createdTime"])
+                 >= chat[since] - (86400 if o["id"] in day_only else 300)]
+        # всё увиденное отмечаем сразу, даже если оно не подходит под фильтр
+        self.store.mark_seen(chat_id, list(offers), it)
+        fresh = [o for o in fresh if matches(o, chat)]
+        fresh.sort(key=lambda o: parse_time(o.get("createdTime")))
+        fresh = dedup(fresh)
+        fresh = pick(fresh[-MAX_PER_CYCLE:], MAX_PER_CYCLE, blocked_reqs(chat, levels))
+
+        sent = 0
+        for i, o in enumerate(fresh):
+            if self.send_offer(chat_id, o) is not None:
+                self.store.add_history(chat_id, o)
+                if it:  # «Джун» её уже не покажет, а отклик попадёт в список IT
+                    for oid in o["copies"]:
+                        self.store.add_junior(chat_id, oid)
+                sent += 1
+            elif self.tg.last_error and self.tg.last_error[0] == 403:
+                # бота заблокировали или выгнали из группы — больше не шлём
+                self.store.update_chat(chat_id, reset_baseline=False, active=0, it_active=0)
+                log.info("Чат %s: нет доступа, поставлен на паузу", chat_id)
+                break
+            elif not self.tg.last_error or self.tg.last_error[0] >= 500:
+                # Telegram недоступен — пришлём в следующую проверку
+                self.store.forget_seen(chat_id, [x["id"] for x in fresh[i:]], it)
+                break
+            time.sleep(1.1)  # лимит Telegram ~1 сообщение/сек в чат
+        if sent:
+            self.store.add_sent(chat_id, sent)
+            log.info("Чат %s, %s: отправлено %d", chat_id, name, sent)
+
+    def poll_olx(self):
+        last_cleanup = last_remind = 0
+        while True:
+            for check in (self.check_once, self.check_it):
+                try:
+                    check()
+                except Exception:
+                    log.exception("Ошибка проверки сайтов")
+            if time.time() - last_remind > 3600:
+                try:
+                    self.send_reminders()
+                except Exception:
+                    log.exception("Ошибка напоминаний")
+                last_remind = time.time()
+            if time.time() - last_cleanup > 86400:
+                try:
+                    self.store.cleanup()
+                except Exception:
+                    log.exception("Ошибка очистки базы")
+                last_cleanup = time.time()
+            time.sleep(POLL_INTERVAL)
+
+    def run(self):
+        me = self.tg.call("getMe")
+        if not me:
+            raise SystemExit("Не удалось подключиться к Telegram. Проверьте BOT_TOKEN и интернет.")
+        if not ALLOWED_USERS:
+            log.warning("ALLOWED_USERS в .env пуст: напишите боту, он пришлёт ID, который туда вписать.")
+        log.info("Бот @%s запущен. Проверка сайтов каждые %d с.", me.get("username"), POLL_INTERVAL)
+        self.tg.call("setMyCommands", commands=[
+            {"command": "settings", "description": "Город, категории, фильтр"},
+            {"command": "my", "description": "Мои отклики"},
+            {"command": "junior", "description": "Джун-вакансии в IT"},
+            {"command": "add", "description": "Добавить отклик вручную: /add ссылка название"},
+            {"command": "status", "description": "Текущие настройки"},
+            {"command": "pause", "description": "Остановить всё"},
+            {"command": "resume", "description": "Запуск"},
+            {"command": "help", "description": "Помощь"},
+        ])
+        threading.Thread(target=self.poll_olx, daemon=True).start()
+        self.poll_updates()
+
+
+def main():
+    if not re.fullmatch(r"\d+:[\w-]{30,}", BOT_TOKEN, re.A):
+        raise SystemExit("Нет токена. Впишите токен от @BotFather в файл .env рядом со скриптом: BOT_TOKEN=123456:AA...")
+    if "--check" in sys.argv:  # start.bat проверяет настройки до того, как свернуть окно
+        if not Telegram(BOT_TOKEN).call("getMe"):
+            raise SystemExit("Не удалось подключиться к Telegram. Проверьте BOT_TOKEN и интернет.")
+        return
+    Bot(Telegram(BOT_TOKEN), Storage(DB_PATH)).run()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        log.info("Остановлено.")
