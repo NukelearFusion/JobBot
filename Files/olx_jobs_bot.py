@@ -28,7 +28,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 
 # --------------------------------------------------------------------------
@@ -152,6 +152,7 @@ LEVEL_QUERY = {
 HISTORY_PAGE = 10              # вакансий на одной странице «Истории»
 SEARCH_COUNT = 5               # сколько свежих вакансий показывает поиск
 SEARCH_PAGES = 3               # сколько страниц OLX просматривает поиск
+REMOTE_WAIT = 3                # сек поиск ждёт удалёнку, когда остальное готово: OLX порой зависает на 20 с
 NEW_PAGES = 20                 # предел страниц одной выдачи за проверку (обычно хватает первой)
 RETRY_PAUSE = 5                # сек перед повтором, если страница не загрузилась
 BURST_PAUSE = 0.3              # сек между сообщениями поиска: пачку из 5 Telegram пропускает и без секунды
@@ -243,7 +244,7 @@ class Storage:
                     ts         REAL    NOT NULL,
                     PRIMARY KEY (chat_id, message_id)
                 );
-                -- IT-вакансии, присланные рассылкой или кнопкой «Джун» (не чистится: повторно не присылаем)
+                -- IT-вакансии, присланные рассылкой или кнопкой «IT» (не чистится: повторно не присылаем)
                 CREATE TABLE IF NOT EXISTS junior_sent (
                     chat_id  INTEGER NOT NULL,
                     offer_id INTEGER NOT NULL,
@@ -297,9 +298,7 @@ class Storage:
             if "cities" not in cols:  # раньше город был один, в колонке city
                 self.db.execute("ALTER TABLE chats ADD COLUMN cities TEXT NOT NULL DEFAULT '[\"poznan\"]'")
                 self.db.execute("UPDATE chats SET cities = '[\"' || city || '\"]'")
-            # «Настройки (IT)»: только свои города (+ удалёнка) или вся Польша; платформы; уровни
-            if "junior_city" not in cols:
-                self.db.execute("ALTER TABLE chats ADD COLUMN junior_city INTEGER NOT NULL DEFAULT 1")
+            # «Настройки (IT)»: платформы и уровни
             if "junior_sites" not in cols:
                 self.db.execute("ALTER TABLE chats ADD COLUMN junior_sites TEXT NOT NULL DEFAULT '%s'"
                                 % json.dumps(list(JUNIOR_SITES)))
@@ -319,6 +318,10 @@ class Storage:
                 self.db.execute("ALTER TABLE chats ADD COLUMN it_since REAL NOT NULL DEFAULT 0")
                 self.db.execute("ALTER TABLE chats ADD COLUMN it_base INTEGER NOT NULL DEFAULT 1")
                 self._split_it()
+            # удалёнку в другой работе и на OLX бот стал присылать позже: вышедшую до обновления не шлём
+            if "remote_since" not in cols:
+                self.db.execute("ALTER TABLE chats ADD COLUMN remote_since REAL NOT NULL DEFAULT 0")
+                self.db.execute("UPDATE chats SET remote_since = ?", (time.time(),))
             # отклики на IT-вакансии — отдельный список (kind='junior')
             cols = [r[1] for r in self.db.execute("PRAGMA table_info(applications)")]
             if "kind" not in cols:
@@ -397,7 +400,7 @@ class Storage:
         return {r[0] for r in rows}
 
     def sent_ids(self, chat_id):
-        """Что уже присылали (любая рассылка, «Джун») или есть в трекере."""
+        """Что уже присылали (любая рассылка, «IT») или есть в трекере."""
         with self.lock:
             rows = self.db.execute(
                 "SELECT offer_id FROM history WHERE chat_id=:chat UNION "
@@ -522,7 +525,7 @@ class Storage:
             self.db.commit()
 
     def list_apps(self, chat_id, offset, limit, kind="all"):
-        """kind='all' — все отклики, 'junior' — только IT (рассылка и «Джун»)."""
+        """kind='all' — все отклики, 'junior' — только IT (рассылка и «IT»)."""
         order = "CASE status " + " ".join(f"WHEN '{s}' THEN {i}" for i, s in enumerate(APP_ORDER)) + " END"
         where = f"chat_id=? AND status NOT IN {NOT_APPLIED}" + (" AND kind=?" if kind != "all" else "")
         args = (chat_id,) + ((kind,) if kind != "all" else ())
@@ -775,7 +778,7 @@ def fetch_html(url):
     return body.decode("utf-8", "replace")
 
 
-def fetch_listing(path, city, page=1, words="", experience=""):
+def fetch_listing(path, city, page=1, words="", experience="", remote=False):
     """Одна страница поиска: (объявления, всего страниц). Без города — вся Польша.
 
     Сайт встраивает список объявлений в страницу как JSON
@@ -784,6 +787,8 @@ def fetch_listing(path, city, page=1, words="", experience=""):
     url = OLX_PAGE.format(path="/".join(p for p in (path, city, words and f"q-{words}") if p))
     if experience:
         url += f"&search%5Bfilter_enum_experience%5D%5B0%5D={experience}"
+    if remote:
+        url += "&search%5Bfilter_enum_workplace%5D%5B0%5D=remote_work_possibility"
     if page > 1:
         url += f"&page={page}"
     text = fetch_html(url)
@@ -793,6 +798,20 @@ def fetch_listing(path, city, page=1, words="", experience=""):
     raw, _ = json.JSONDecoder().raw_decode(text[text.index('"', marker):])
     listing = json.loads(raw)["listing"]["listing"]
     return listing["ads"], listing.get("totalPages") or 1
+
+
+def olx_remote(offer):
+    """Удалёнка ли это. Если отмечена и работа в офисе — нет: так отмечают и монтажников, и склад."""
+    modes = next((p.get("normalizedValue") or [] for p in offer.get("params") or [] if p.get("key") == "workplace"), [])
+    return "remote_work_possibility" in modes and "on_site" not in modes
+
+
+def fetch_olx(path, place, page=1, words="", experience=""):
+    """Одна страница поиска в городе или, если place — кортеж из places(), удалёнка со всей Польши."""
+    if not is_remote(place):
+        return fetch_listing(path, place, page, words, experience)
+    ads, pages = fetch_listing(path, "", page, words, experience, remote=True)
+    return [{**o, "remote": True} for o in ads if olx_remote(o)], pages
 
 
 # --------------------------------------------------------------------------
@@ -815,13 +834,10 @@ def pracuj_offer(group, cities, remote_ok=False):
     как пригороды на OLX.
     """
     offers = group.get("offers") or []
-    if cities is None:  # поиск по всей Польше — город не проверяем
+    names = tuple(CITIES[c]["pl"] for c in cities)
+    off = next((o for o in offers if (o.get("displayWorkplace") or "").startswith(names)), None)
+    if not off and remote_ok and "Praca zdalna" in (group.get("workModes") or []):
         off = offers[0] if offers else None
-    else:
-        names = tuple(CITIES[c]["pl"] for c in cities)
-        off = next((o for o in offers if (o.get("displayWorkplace") or "").startswith(names)), None)
-        if not off and remote_ok and "Praca zdalna" in (group.get("workModes") or []):
-            off = offers[0] if offers else None
     if not off or not off.get("partitionId"):
         return None
     return {
@@ -855,12 +871,18 @@ def pracuj_url(city, cc="", levels="", analyst=False, remote=False, page=1):
     return url
 
 
-def fetch_pracuj(cc, city, page=1, levels=""):
-    """Одна страница поиска Pracuj: (вакансии в городе, всего страниц)."""
-    url = pracuj_url(city, cc, levels, page=page)
+def fetch_pracuj(cc, place, page=1, levels=""):
+    """Одна страница поиска Pracuj: (вакансии в городе или удалёнка, всего страниц)."""
+    remote = is_remote(place)
+    url = pracuj_url(None if remote else place, cc, levels, remote=remote, page=page)
     data = next(q for q in pracuj_queries(url) if q["queryKey"][0] == "jobOffers")["state"]["data"]
     groups = data.get("groupedOffers") or []
-    offers = [o for o in (pracuj_offer(g, [city]) for g in groups) if o]
+    # отмечена и работа на месте — это не удалёнка (см. olx_remote), такие берём только из своих городов
+    offers = [o for o in (pracuj_offer(g, place if remote else [place],
+                                       remote and "Praca stacjonarna" not in (g.get("workModes") or []))
+                          for g in groups) if o]
+    if remote:
+        offers = [{**o, "remote": True} for o in offers]
     pages = max(1, -(-(data.get("groupedOffersTotalCount") or 0) // 50))
     return offers, pages
 
@@ -891,7 +913,7 @@ def fetch_pracuj_description(url):
 
 
 # --------------------------------------------------------------------------
-# IT (рассылка и кнопка «Джун»): вакансии выбранных уровней, город + удалёнка
+# IT (рассылка и кнопка «IT»): вакансии выбранных уровней, свои города + удалёнка
 # --------------------------------------------------------------------------
 
 JUNIOR_COUNT = 5
@@ -1094,15 +1116,14 @@ def next_data(url):
 
 
 def fetch_bulldog(city, levels="", analyst=False, remote_only=False):
-    """Город и удалёнка; city=None — вся Польша.
-    remote_only — удалёнка из любых городов: по запросу города сайт даёт только местную."""
-    name = "Remote" if remote_only else CITIES[city]["pl"] if city else ""
-    filters = (name and "city," + urllib.parse.quote(name), levels and "experienceLevel," + levels,
+    """Город и удалёнка. remote_only — удалёнка из любых городов: по запросу города сайт даёт только местную."""
+    name = "Remote" if remote_only else CITIES[city]["pl"]
+    filters = ("city," + urllib.parse.quote(name), levels and "experienceLevel," + levels,
                analyst and "role,analyst", "order,published,desc")
     out = []
     for o in next_data("https://bulldogjob.pl/companies/jobs/s/" + "/".join(f for f in filters if f)).get("jobs") or []:
         remote = o.get("remote") or ((o.get("environment") or {}).get("remotePossible") or 0) >= 100
-        here = not remote_only and (not city or in_city(o.get("city"), city))
+        here = not remote_only and in_city(o.get("city"), city)
         if not here and not remote:
             continue
         contracts = [label for flag, label in (("contractEmployment", "UoP"), ("contractB2b", "B2B")) if o.get(flag)]
@@ -1122,8 +1143,8 @@ def protocol_url(place, levels="", analyst=False, page=1):
 
 
 def fetch_protocol(url, cities):
-    """Свои города и удалёнка; cities=None — вся Польша."""
-    names = {CITIES[c]["pl"] for c in cities or []}
+    """Свои города и удалёнка."""
+    names = {CITIES[c]["pl"] for c in cities}
     out = []
     for o in (next_data(url).get("offersResponse") or {}).get("offers") or []:
         levels = {x.get("value") for x in o.get("positionLevels") or []}
@@ -1131,8 +1152,7 @@ def fetch_protocol(url, cities):
         places = [w.get("city") for w in o.get("workplace") or [] if w.get("city")]
         places.sort(key=lambda p: p not in names)  # свои города первыми: показываем только два
         remote = bool(modes & {"remote", "zdalna"})
-        here = not names or names & set(places)
-        if not here and not remote:
+        if not names & set(places) and not remote:
             continue
         sal = o.get("salary") or {}
         unit = ((sal.get("timeUnit") or {}).get("shortForm") or "").rstrip(".")
@@ -1146,25 +1166,24 @@ def fetch_protocol(url, cities):
 
 
 def fetch_pracuj_junior(city, levels, analyst=False, remote_for=None, page=1):
-    """city=None — вся Польша; remote_for — удалёнка из любых городов (если есть свой, показываем его)."""
+    """Вакансии в городе; remote_for — удалёнка из любых городов (если есть свой, показываем его)."""
     url = pracuj_url(city, PRACUJ_IT, levels, analyst, bool(remote_for), page)
-    cities = remote_for or (city and [city])
+    cities = remote_for or [city]
     data = next(q for q in pracuj_queries(url) if q["queryKey"][0] == "jobOffers")["state"]["data"]
     return [o for o in (pracuj_offer(g, cities, remote_ok=bool(remote_for))
                         for g in data.get("groupedOffers") or []) if o]
 
 
 def junior_feeds(cities, sites, levels, analyst=False):
-    """[(сайт, функция от номера страницы)] — загрузки IT-вакансий.
-    cities — свои города + удалёнка; None — вся Польша (удалёнка там и так есть).
+    """[(сайт, функция от номера страницы, удалёнка ли это)] — загрузки IT-вакансий: свои города + удалёнка.
     levels — ключи LEVELS; что фильтр сайта пропустил лишнего, отсеет it_matches()."""
     levels = [key for key in LEVELS if key in levels]
     lv = {site: level_query(site, levels) for site in JUNIOR_SITES}
     if "none" in levels:
         lv["pracuj"] = lv["pracuj"].replace("1,2", "1", 1)  # 2 — физический труд, в IT не нужен
     jj_cat, nf_cat = ("analytics", "business-analyst") if analyst else ("", "")
-    olx = lambda city: ("olx", lambda page=1: fetch_listing(
-        OLX_IT, city, page, words="analityk" if analyst else "", experience=lv["olx"])[0])
+    olx = lambda place: ("olx", lambda page=1: fetch_olx(
+        OLX_IT, place, page, words="analityk" if analyst else "", experience=lv["olx"])[0])
     # Bulldogjob и NoFluffJobs не листаем: у первого на странице вакансии за неделю, второй отдаёт только её
     bulldog = lambda city, remote=False: ("bulldog", lambda page=1: [] if page > 1 else fetch_bulldog(
         city, lv["bulldog"], analyst, remote))
@@ -1178,16 +1197,13 @@ def junior_feeds(cities, sites, levels, analyst=False):
         nofluff_url(place, nf_cat, lv["nofluff"])))
     protocol = lambda place: ("protocol", lambda page=1: fetch_protocol(
         protocol_url(place, lv["protocol"], analyst, page), cities))
-    if cities:
-        feeds = [pracuj(None, cities), justjoin("remote", True), rocket("wszystkie-lokalizacje", True),
-                 nofluff("praca-zdalna"), protocol("zdalna;rw"), bulldog(None, True)]
-        for city in cities:
-            feeds += [olx(city), bulldog(city), pracuj(city), justjoin(city, False), rocket(city, False),
-                      nofluff(city), protocol(f"{city};wp")]
-    else:
-        feeds = [olx(None), bulldog(None), pracuj(None), justjoin("all-locations", False),
-                 rocket("wszystkie-lokalizacje", False), nofluff("" if analyst else "praca-it"), protocol("")]
-    return [(JUNIOR_SITES[key], fn) for key, fn in feeds if key in sites]
+    remote = [olx(tuple(cities)), pracuj(None, cities), justjoin("remote", True), rocket("wszystkie-lokalizacje", True),
+              nofluff("praca-zdalna"), protocol("zdalna;rw"), bulldog(None, True)]
+    feeds = []
+    for city in cities:
+        feeds += [olx(city), bulldog(city), pracuj(city), justjoin(city, False), rocket(city, False),
+                  nofluff(city), protocol(f"{city};wp")]
+    return [(JUNIOR_SITES[key], fn, part is remote) for part in (remote, feeds) for key, fn in part if key in sites]
 
 
 def fill_dates(offers, posting=None):
@@ -1241,17 +1257,30 @@ def chat_feeds(chat, categories):
     return [(s, query, levels) for key in categories for s, query in category_feeds(key, chat["sources"])]
 
 
-def fetch_feed(source, query, city, page=1, levels=()):
-    """Одна страница выдачи в городе: (вакансии, всего страниц; у RocketJobs — неизвестно, отдаём 1).
+def places(chat):
+    """Где искать другую работу: удалёнка — все города чата вместе (вакансию из своего города показываем с ним),
+    потом каждый город. Удалёнка первой: если вакансия есть и там и там, остаётся городская."""
+    return [tuple(chat["cities"]), *chat["cities"]]
+
+
+def is_remote(place):
+    return isinstance(place, tuple)
+
+
+def fetch_feed(source, query, place, page=1, levels=()):
+    """Одна страница выдачи, place — из places(): (вакансии, всего страниц; у RocketJobs — неизвестно, отдаём 1).
     query — из category_feeds(); лишнее потом отсеет offer_matches()."""
     levels = level_query(source, levels)
     if source == "pracuj":
-        return fetch_pracuj(query, city, page, levels)
+        return fetch_pracuj(query, place, page, levels)
     if source == "olx":
-        ads, pages = fetch_listing(query, city, page, experience=levels)
+        ads, pages = fetch_olx(query, place, page, experience=levels)
         # в общем разделе Praca есть и IT — оно приходит отдельно
         return [o for o in ads if (o.get("category") or {}).get("id") not in OLX_IT_IDS], pages
-    return fetch_jj_like(source, jj_url(source, city, query, levels, page=page), False, city), 1
+    if is_remote(place):
+        url = jj_url(source, "wszystkie-lokalizacje", query, levels, remote=True, page=page)
+        return [{**o, "remote": True} for o in fetch_jj_like(source, url, True)], 1
+    return fetch_jj_like(source, jj_url(source, place, query, levels, page=page), False, place), 1
 
 
 def offer_key(offer):
@@ -1276,7 +1305,7 @@ def dedup(offers):
 
 def pick(offers, count, blocked, posting=None):
     """Первые count вакансий без требований из «Скрывать» (blocked).
-    В выдаче сайтов «Джун» описания нет — загружаем страницы порциями, пока не наберём."""
+    В выдаче сайтов «IT» описания нет — загружаем страницы порциями, пока не наберём."""
     if not blocked:
         return offers[:count]
     found = []
@@ -1318,6 +1347,22 @@ def latest_time(value):
 def raised(offer):
     """Когда объявление последний раз подняли — по этому времени сайты сортируют выдачу."""
     return offer.get("lastRefreshTime") or offer.get("createdTime")
+
+
+def load_feeds(load, feeds, remote):
+    """[load(feed)], все загрузки разом. remote(feed) — это удалёнка: у неё свои потоки, чтобы не отнимать их
+    у городов, и ждём её не дольше REMOTE_WAIT после остальных. Не успела — вместо результата None."""
+    pool = ThreadPoolExecutor(max_workers=8 + sum(map(remote, feeds)))
+    jobs = [pool.submit(load, feed) for feed in feeds]  # удалёнка в списках первая — сразу занимает свои потоки
+    wait([job for feed, job in zip(feeds, jobs) if not remote(feed)])
+    wait(jobs, timeout=REMOTE_WAIT)
+    pool.shutdown(wait=False)
+    return [job.result() if job.done() else None for job in jobs]
+
+
+def load_problems(failed, late):
+    return ((f"\nНе ответил: {', '.join(sorted(failed))}" if failed else "")
+            + (f"\nУдалёнка не успела загрузиться: {', '.join(sorted(late))}" if late else ""))
 
 
 def load_pages(load, more=None):
@@ -1369,8 +1414,8 @@ def it_matches(offer, chat):
             and not blocked_reqs(chat, "junior_levels") & offer_requirements(offer))
 
 
-def city_names(chat):
-    return ", ".join(CITIES[c]["name"] for c in chat["cities"])
+def where(chat):
+    return ", ".join(CITIES[c]["name"] for c in chat["cities"]) + " + удалёнка"
 
 
 def offer_matches(offer, chat):
@@ -1381,7 +1426,7 @@ def offer_matches(offer, chat):
         # город уже проверен при загрузке; телефонов другие сайты не публикуют — фильтр только для OLX
         return not (blocked and blocked & offer_requirements(offer))
     loc_city_id = (offer.get("location") or {}).get("cityId")
-    if loc_city_id and loc_city_id not in [CITIES[c]["city_id"] for c in chat["cities"]]:
+    if loc_city_id and loc_city_id not in [CITIES[c]["city_id"] for c in chat["cities"]] and not olx_remote(offer):
         return False  # OLX подмешивает пригороды — оставляем только сами города
     if chat["phone_only"] and not ((offer.get("contact") or {}).get("phone") or text_phones(offer)):
         return False
@@ -1661,14 +1706,14 @@ def offer_keyboard(offer, site):
         [{"text": "Интересно", "callback_data": f"app:like:{offer['id']}"},
          {"text": "Не интересно", "callback_data": f"app:hide:{offer['id']}"}],
     ]
-    # у Pracuj и сайтов «Джун» описание загрузится при нажатии
+    # у Pracuj и сайтов «IT» описание загрузится при нажатии
     if offer.get("source") in ("pracuj", *BOARDS) or description_text(offer):
         keyboard.insert(0, info)
     return keyboard
 
 
 def format_board(offer):
-    """Вакансия Pracuj или сайтов «Джун» (у них одинаковый вид)."""
+    """Вакансия Pracuj или сайтов «IT» (у них одинаковый вид)."""
     lines = [f"<b>{html.escape(offer['title'])}</b>"]
     for value in (offer["salary_text"], offer["place"], " · ".join(offer["details"])):
         if value:
@@ -1698,7 +1743,7 @@ def format_offer(offer):
     if salary:
         lines.append(html.escape(salary))
     if place:
-        lines.append(html.escape(place))
+        lines.append(html.escape(place + (" · удалёнка" if olx_remote(offer) else "")))
     if details:
         lines.append(html.escape(" · ".join(details)))
     phones = text_phones(offer)
@@ -1725,7 +1770,7 @@ def mark(on, label):
 def settings_text(chat):
     label = "Города" if len(chat["cities"]) > 1 else "Город"
     state = lambda on: "🟢 работает" if on else "🔴 на паузе"
-    return (f"<b>Вакансии</b>\n\n{label}: <b>{city_names(chat)}</b>\n"
+    return (f"<b>Вакансии</b>\n\n{label}: <b>{where(chat)}</b>\n"
             f"IT: <b>{state(chat['it_active'])}</b>\nДругая работа: <b>{state(chat['active'])}</b>")
 
 
@@ -1736,7 +1781,7 @@ def settings_keyboard(chat):
         *(cities[i:i + 2] for i in range(0, len(cities), 2)),
         [{"text": f"{'Пауза' if chat['it_active'] else 'Запуск'} (IT)", "callback_data": "ittoggle"}],
         [{"text": f"{'Пауза' if chat['active'] else 'Запуск'} (другая работа)", "callback_data": "toggle"}],
-        [{"text": "Свежие вакансии", "callback_data": "search"}, {"text": "Джун", "callback_data": "junior"}],
+        [{"text": "Свежие вакансии", "callback_data": "search"}, {"text": "IT", "callback_data": "junior"}],
         [{"text": "Интересно", "callback_data": "likes:0"}],
         [{"text": "Настройки", "callback_data": "set"}, {"text": "Мои отклики", "callback_data": "myapps"}],
         [{"text": "История", "callback_data": "hist:0"}, {"text": "Очистить чат", "callback_data": "clear"}],
@@ -1756,7 +1801,7 @@ SET_VIEW = ("<b>Настройки</b>", [
     BACK,
 ])
 MYAPPS_VIEW = ("<b>Мои отклики</b>", [
-    [{"text": "Все", "callback_data": "apps:0"}, {"text": "Джун", "callback_data": "apps:0j"}],
+    [{"text": "Все", "callback_data": "apps:0"}, {"text": "IT", "callback_data": "apps:0j"}],
     BACK,
 ])
 
@@ -1831,12 +1876,10 @@ def sources_view(chat):
 
 
 def junior_view(chat):
-    """Окно «Настройки (IT)»: свои города или вся Польша, уровень, аналитики, платформы."""
-    where = f"{city_names(chat)} + удалёнка" if chat["junior_city"] else "вся Польша"
+    """Окно «Настройки (IT)»: уровень, аналитики, платформы. Города — общие, в главном меню."""
     levels = levels_summary(chat["junior_levels"], JUNIOR_LEVELS) or "любой"
-    text = f"<b>Настройки (IT)</b>\n\nГде: <b>{where}</b>\nУровень: <b>{levels}</b>"
-    kb = [[{"text": mark(chat["junior_city"], city_names(chat)), "callback_data": "jcity"}],
-          [{"text": "Изменить уровень", "callback_data": "jlvls"}],
+    text = f"<b>Настройки (IT)</b>\n\nУровень: <b>{levels}</b>"
+    kb = [[{"text": "Изменить уровень", "callback_data": "jlvls"}],
           [{"text": mark(chat["analyst"], "Только аналитики"), "callback_data": "analyst"}]]
     sites = [{"text": mark(key in chat["junior_sites"], name), "callback_data": f"jsite:{key}"}
              for key, name in JUNIOR_SITES.items()]
@@ -1894,7 +1937,7 @@ def not_ready(chat, it=False):
 
 
 def search_view(chat):
-    text = f"<b>Свежие вакансии</b> · {city_names(chat)}"
+    text = f"<b>Свежие вакансии</b> · {where(chat)}"
     kb = [[{"text": CATEGORIES[key][0], "callback_data": f"find:{key}"}] for key in CATEGORY_ORDER]
     kb.append(BACK)
     return text, kb
@@ -1960,7 +2003,7 @@ def tracked_keyboard(offer_id, url, rows=None):
 
 
 def list_tok(page, kind):
-    """Страница списка в callback_data: «3» — «Все», «3j» — «Джун»."""
+    """Страница списка в callback_data: «3» — «Все», «3j» — «IT»."""
     return f"{page}j" if kind == "junior" else str(page)
 
 
@@ -1970,7 +2013,7 @@ def parse_tok(tok):
 
 def apps_view(store, chat_id, page, kind="all"):
     """Список откликов: kind='all' — все, 'junior' — на IT-вакансии."""
-    title = "Отклики: джун" if kind == "junior" else "Отклики: все"
+    title = "Отклики: IT" if kind == "junior" else "Отклики: все"
     total, rows = store.list_apps(chat_id, page * HISTORY_PAGE, HISTORY_PAGE, kind)
     if not total:
         return f"<b>{title}</b>\n\nПока пусто.", [BACK_APPS]
@@ -2023,7 +2066,7 @@ def app_card(app, page, footer=""):
         {"text": "Удалить", "callback_data": f"app:d:{oid}:{page}"},
     ])
     kb.append([{"text": "Открыть вакансию", "url": app["url"]}])
-    back = "‹ Отклики: джун" if str(page).endswith("j") else "‹ Отклики: все"
+    back = "‹ Отклики: IT" if str(page).endswith("j") else "‹ Отклики: все"
     kb.append([{"text": back, "callback_data": f"apps:{page}"}])
     return "\n".join(lines) + footer, kb
 
@@ -2077,7 +2120,7 @@ HELP = (
     "<b>Бот вакансий</b>\n\n"
     "/settings — настройки\n"
     "/my — мои отклики\n"
-    "/junior — джун-вакансии в IT\n"
+    "/junior — свежие вакансии в IT\n"
     "/add — добавить отклик\n"
     "/status — статус\n"
     "/pause — остановить всё\n"
@@ -2218,11 +2261,10 @@ class Bot:
             page = max(0, int(data.split(":", 1)[1] or 0))
             self.tg.edit(chat_id, message_id, *history_view(self.store, chat_id, page))
             return
-        if data in ("jset", "jcity", "analyst") or data.startswith("jsite:"):
+        if data in ("jset", "analyst") or data.startswith("jsite:"):
             note = None
-            if data in ("jcity", "analyst"):
-                field = "junior_city" if data == "jcity" else data
-                self.store.update_chat(chat_id, reset_baseline=False, reset_it=True, **{field: 0 if chat[field] else 1})
+            if data == "analyst":
+                self.store.update_chat(chat_id, reset_baseline=False, reset_it=True, analyst=0 if chat["analyst"] else 1)
             elif data.startswith("jsite:"):
                 key = data.split(":", 1)[1]
                 if key in JUNIOR_SITES:
@@ -2285,7 +2327,7 @@ class Bot:
                 return answer(not_ready(chat, it=True))
             if chat_id in self.searching:
                 return answer("Поиск уже идёт, подожди")
-            answer("Ищу джун-вакансии…")
+            answer("Ищу: IT…")
             self.start_junior(chat_id)
             return
         if data == "search":
@@ -2446,7 +2488,7 @@ class Bot:
         self.tg.edit(chat_id, message_id, *desc_view(title, url, desc["ru"] if translated else desc["text"], translated))
 
     def load_desc(self, msg, oid):
-        """Описание из базы; у Pracuj и сайтов «Джун» при первом нажатии загружаем со страницы вакансии."""
+        """Описание из базы; у Pracuj и сайтов «IT» при первом нажатии загружаем со страницы вакансии."""
         desc = self.store.get_desc(oid)
         url = offer_from_message(msg)[1]
         if not desc and oid >= PRACUJ_ID_BASE and is_job_page(url):
@@ -2527,7 +2569,7 @@ class Bot:
     # ---- трекер откликов ----
     def on_tracker(self, cq, chat_id, message_id, data, answer):
         """Кнопки трекера:
-        apps:<стр>                      — список (стр. «3» — все, «3j» — джун)
+        apps:<стр>                      — список (стр. «3» — все, «3j» — IT)
         app:add|like|hide:<id>          — под вакансией: «Откликнулся» / «Интересно» / «Не интересно»
         app:o:<id>                      — открыть карточку новым сообщением
         app:v|n|d|D:<id>:<стр>          — карточка / заметка / удалить? / удалить
@@ -2736,29 +2778,33 @@ class Bot:
         fetch = fetch or fetch_feed
         try:
             chat = self.store.get_chat(chat_id)
-            offers, failed = {}, set()
+            offers, failed, late = {}, set(), set()
 
             def load(feed):
                 # OLX и Pracuj сортируют выдачу по «поднятию», а не по дате публикации: на первой
                 # странице много старых поднятых объявлений, поэтому смотрим несколько страниц
-                city, (source, query, levels) = feed
-                ads = []
+                place, (source, query, levels) = feed
+                ads, ok = [], True
                 try:
                     for page in range(1, SEARCH_PAGES + 1):
-                        part, total_pages = fetch(source, query, city, page, levels)
+                        part, total_pages = fetch(source, query, place, page, levels)
                         ads += part
                         if page >= total_pages:
                             break
                         time.sleep(0.5)
                 except Exception as e:
                     log.warning("Поиск %s/%s/%s ошибка: %s", chat_id, source, key, e)
-                    failed.add(SOURCES[source])
-                return ads
+                    ok = False
+                return ads, ok
 
-            with ThreadPoolExecutor(max_workers=8) as pool:
-                feeds = [(city, feed) for city in chat["cities"] for feed in chat_feeds(chat, [key])]
-                for ads in pool.map(load, feeds):
-                    offers.update((o["id"], o) for o in ads)
+            feeds = [(place, feed) for place in places(chat) for feed in chat_feeds(chat, [key])]
+            for (_, feed), result in zip(feeds, load_feeds(load, feeds, lambda f: is_remote(f[0]))):
+                ads, ok = result or ([], True)
+                offers.update((o["id"], o) for o in ads)
+                if not ok:
+                    failed.add(SOURCES[feed[0]])
+                if not result:
+                    late.add(SOURCES[feed[0]])
             if failed and not offers:
                 raise RuntimeError("ни один сайт не ответил")
             tracked = self.store.app_ids(chat_id)  # уже в трекере или «Не интересно»
@@ -2767,9 +2813,8 @@ class Bot:
             found.sort(key=lambda o: parse_time(o.get("createdTime")), reverse=True)
             found = pick(dedup(found), SEARCH_COUNT, blocked_reqs(chat))
 
-            head = " · ".join(x for x in (CATEGORIES[key][0], city_names(chat), levels_summary(chat["levels"])) if x)
-            if failed:
-                head += f"\nНе ответил: {', '.join(sorted(failed))}"
+            head = " · ".join(x for x in (CATEGORIES[key][0], where(chat), levels_summary(chat["levels"])) if x)
+            head += load_problems(failed, late)
             if not found:
                 self.say(chat_id, f"{head}\nНичего не нашлось.")
                 return
@@ -2788,7 +2833,7 @@ class Bot:
         threading.Thread(target=self.run_junior, args=(chat_id,), daemon=True).start()
 
     def run_junior(self, chat_id, feeds=None, posting=None):
-        """Кнопка «Джун»: 5 самых свежих IT-вакансий выбранных уровней со всех сайтов,
+        """Кнопка «IT»: 5 самых свежих IT-вакансий выбранных уровней со всех сайтов,
         которые ещё не присылали и нет в откликах."""
         posting = posting or fetch_job_posting
         try:
@@ -2796,23 +2841,23 @@ class Bot:
             if not chat["junior_sites"]:
                 self.say(chat_id, not_ready(chat, it=True))
                 return
-            feeds = feeds or junior_feeds(chat["cities"] if chat["junior_city"] else None,
-                                          chat["junior_sites"], chat["junior_levels"], chat["analyst"])
-            offers, failed = {}, set()
+            feeds = feeds or junior_feeds(chat["cities"], chat["junior_sites"], chat["junior_levels"], chat["analyst"])
+            offers, failed, late = {}, set(), set()
 
             def load(feed):
                 try:
-                    return feed[0], feed[1]()
+                    return feed[1](), True
                 except Exception as e:
-                    log.warning("Джун %s ошибка: %s", feed[0], e)
-                    return feed[0], None
+                    log.warning("Поиск IT %s ошибка: %s", feed[0], e)
+                    return [], False
 
-            with ThreadPoolExecutor(max_workers=8) as pool:
-                for site, ads in pool.map(load, feeds):
-                    if ads is None:
-                        failed.add(site)
-                    for o in ads or []:
-                        offers[o["id"]] = o
+            for feed, result in zip(feeds, load_feeds(load, feeds, lambda f: f[2])):
+                ads, ok = result or ([], True)
+                offers.update((o["id"], o) for o in ads)
+                if not ok:
+                    failed.add(feed[0])
+                if not result:
+                    late.add(feed[0])
             if failed and not offers:
                 raise RuntimeError("ни один сайт не ответил")
 
@@ -2833,25 +2878,23 @@ class Bot:
                 copies[key].append(o["id"])
                 o["copies"] = copies[key]
             found = pick(uniq, JUNIOR_COUNT, blocked_reqs(chat, "junior_levels"), posting)
-            # описание с сайтов «Джун» — со страницы вакансии (у Pracuj загрузится по кнопке)
+            # описание с сайтов «IT» — со страницы вакансии (у Pracuj загрузится по кнопке)
             fill_dates([o for o in found if o.get("source") in BOARDS and not o.get("description")], posting)
 
-            where = f"{city_names(chat)} + удалёнка" if chat["junior_city"] else "вся Польша"
-            head = " · ".join(x for x in ("Аналитики" if chat["analyst"] else "IT", where,
+            head = " · ".join(x for x in ("Аналитики" if chat["analyst"] else "IT", where(chat),
                                           levels_summary(chat["junior_levels"], JUNIOR_LEVELS)) if x)
-            if failed:
-                head += f"\nНе ответил: {', '.join(sorted(failed))}"
+            head += load_problems(failed, late)
             if not found:
-                self.say(chat_id, f"<b>Джун</b>\n{head}\nНовых нет.")
+                self.say(chat_id, f"{head}\nНовых нет.")
                 return
-            self.say(chat_id, f"<b>Джун</b>\n{head}")
+            self.say(chat_id, f"<b>Свежие вакансии</b>\n{head}")
             for o in found:
                 if self.send_offer(chat_id, o) is not None:
                     for oid in o["copies"]:
                         self.store.add_junior(chat_id, oid)
                 time.sleep(BURST_PAUSE)
         except Exception as e:
-            log.warning("Джун %s ошибка: %s", chat_id, e)
+            log.warning("Поиск IT %s ошибка: %s", chat_id, e)
             self.say(chat_id, "Не удалось получить вакансии. Попробуй позже.")
         finally:
             self.searching.discard(chat_id)
@@ -2882,33 +2925,34 @@ class Bot:
         needed, results = {}, {}
         for chat in chats:
             more = self.more_pages(chat)
-            for city in chat["cities"]:
+            for place in places(chat):
                 for feed in chat_feeds(chat, chat["categories"]):
-                    needed.setdefault((city, *feed), []).append(more)
+                    needed.setdefault((place, *feed), []).append(more)
 
-        def load(site):
-            for (city, source, query, levels), mores in needed.items():
-                if source != site:
+        def load(lane):
+            for (place, source, query, levels), mores in needed.items():
+                if (source, is_remote(place)) != lane:
                     continue
                 try:
-                    results[(city, source, query, levels)] = load_pages(
-                        lambda page: fetch(source, query, city, page, levels)[0],
+                    results[(place, source, query, levels)] = load_pages(
+                        lambda page: fetch(source, query, place, page, levels)[0],
                         lambda part: any(more(part) for more in mores))
                 except Exception as e:
-                    log.warning("%s %s/%s ошибка: %s", SOURCES[source], city, query, e)
+                    log.warning("%s %s/%s ошибка: %s", SOURCES[source], "удалёнка" if is_remote(place) else place, query, e)
                     if isinstance(e, urllib.error.HTTPError) and e.code == 403:
                         log.warning("%s вернул 403: сайт блокирует запросы с этого IP/клиента", SOURCES[source])
                 time.sleep(1)
 
-        # сайты — параллельно, страницы одного сайта — по очереди с паузой
-        with ThreadPoolExecutor(max_workers=len(SOURCES)) as pool:
-            list(pool.map(load, SOURCES))
+        # сайты — параллельно, страницы одного сайта — по очереди с паузой; удалёнка отдельно, чтобы не задерживать города
+        lanes = [(site, remote) for site in MAIN_SITES for remote in (False, True)]
+        with ThreadPoolExecutor(max_workers=len(lanes)) as pool:
+            list(pool.map(load, lanes))
 
         for chat in chats:
             if self.store.get_chat(chat["chat_id"]) != chat:
                 continue  # пока грузили, сменили настройки или нажали паузу — проверим в следующий раз
             offers, failed = {}, False
-            for key in [(city, *feed) for city in chat["cities"] for feed in chat_feeds(chat, chat["categories"])]:
+            for key in [(place, *feed) for place in places(chat) for feed in chat_feeds(chat, chat["categories"])]:
                 data = results.get(key)
                 if data is None:
                     failed = True
@@ -2919,12 +2963,12 @@ class Bot:
             self.send_new(chat, offers)
 
     def check_it(self, get_feeds=junior_feeds):
-        """Рассылка IT: сайты, уровни и города из «Настроек (IT)»."""
+        """Рассылка IT: города из главного меню, сайты и уровни из «Настроек (IT)»."""
         groups = {}  # у чатов с одинаковыми настройками загрузка общая
         for chat in self.store.active_chats(it=True):
             if not self.chat_allowed(chat["chat_id"]) or not chat["junior_sites"]:
                 continue
-            key = (tuple(chat["cities"]) if chat["junior_city"] else None, tuple(chat["junior_sites"]),
+            key = (tuple(chat["cities"]), tuple(chat["junior_sites"]),
                    tuple(chat["junior_levels"]), bool(chat["analyst"]))
             groups.setdefault(key, []).append(chat)
         for key, chats in groups.items():
@@ -2956,7 +3000,7 @@ class Bot:
         offers, failed = {}, []
 
         def load(site):
-            for name, fn in feeds:
+            for name, fn, _ in feeds:
                 if name != site:
                     continue
                 try:
@@ -2981,17 +3025,18 @@ class Bot:
             offers = {**self.store.get_queue(chat_id, it), **offers}
         skip = self.store.seen_ids(chat_id, it) | self.store.sent_ids(chat_id)
         fresh = [o for o in offers.values() if o["id"] not in skip]
-        start = chat[since] - 300
+        # вышедшее раньше этого времени — старое
+        started = lambda o: max(chat[since], chat["remote_since"] if o.get("remote") else 0) - 300
         if chat[base]:
             # Первая проверка после смены настроек: старое только отмечаем. Где известен лишь день, считаем старым.
             # Если какой-то сайт не ответил, его старые вакансии потом отсеет проверка даты
-            fresh = [o for o in fresh if parse_time(o.get("createdTime")) >= start]
+            fresh = [o for o in fresh if parse_time(o.get("createdTime")) >= started(o)]
             self.store.update_chat(chat_id, reset_baseline=False, **{base: 0})
             log.info("Чат %s, %s: базовая линия %d объявлений", chat_id, name, len(offers))
         else:
             fill_dates([o for o in fresh if not o.get("createdTime")])
             # старое объявление, всплывшее из-за поднятия, не шлём
-            fresh = [o for o in fresh if not o.get("createdTime") or latest_time(o["createdTime"]) >= start]
+            fresh = [o for o in fresh if not o.get("createdTime") or latest_time(o["createdTime"]) >= started(o)]
 
         def fits(o):
             try:
@@ -3023,7 +3068,7 @@ class Bot:
                 continue
             if ok:
                 self.store.add_history(chat_id, o)
-                if it:  # «Джун» её уже не покажет, а отклик попадёт в список IT
+                if it:  # «IT» её уже не покажет, а отклик попадёт в список IT
                     for oid in o["copies"]:
                         self.store.add_junior(chat_id, oid)
                 sent += 1
@@ -3072,7 +3117,7 @@ class Bot:
         self.tg.call("setMyCommands", commands=[
             {"command": "settings", "description": "Города, категории, фильтр"},
             {"command": "my", "description": "Мои отклики"},
-            {"command": "junior", "description": "Джун-вакансии в IT"},
+            {"command": "junior", "description": "Свежие вакансии в IT"},
             {"command": "add", "description": "Добавить отклик вручную: /add ссылка название"},
             {"command": "status", "description": "Текущие настройки"},
             {"command": "pause", "description": "Остановить всё"},
