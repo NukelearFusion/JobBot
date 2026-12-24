@@ -86,7 +86,7 @@ CITIES = {
     "krakow": {"name": "Краков", "city_id": 8959, "pl": "Kraków", "en": "Krakow"},
 }
 
-# Сайты, с которых берём вакансии (порядок = порядок кнопок в окнах «Сайты» и «Настройки (IT)»)
+# Сайты, с которых берём вакансии (порядок = порядок кнопок в окнах «Сайты»)
 SOURCES = {
     "olx": "OLX", "pracuj": "Pracuj.pl", "rocketjobs": "RocketJobs", "justjoin": "JustJoin",
     "nofluff": "NoFluffJobs", "bulldog": "Bulldogjob", "protocol": "theprotocol",
@@ -1812,7 +1812,7 @@ def general_view(chat):
     hidden = ", ".join(REQUIREMENTS[k] for k in REQUIREMENTS if k in chat["block_reqs"]) or "нет"
     text = (
         "<b>Настройки (другая работа)</b>\n\n"
-        f"Сайты: <b>{sources_summary(chat)}</b>\n"
+        f"Сайты: <b>{sources_summary(chat['sources'])}</b>\n"
         f"Категории: <b>{cats}</b>\n"
         f"Уровень: <b>{levels_summary(chat['levels']) or 'любой'}</b>\n"
         f"Скрывать: <b>{hidden}</b>"
@@ -1864,8 +1864,8 @@ REQ_GROUPS = [
 ]
 
 
-def sources_summary(chat):
-    return ", ".join(SOURCES[s] for s in MAIN_SITES if s in chat["sources"]) or "не выбраны"
+def sources_summary(chosen):
+    return ", ".join(name for key, name in SOURCES.items() if key in chosen) or "не выбраны"
 
 
 def sources_view(chat):
@@ -1876,16 +1876,20 @@ def sources_view(chat):
 
 
 def junior_view(chat):
-    """Окно «Настройки (IT)»: уровень, аналитики, платформы. Города — общие, в главном меню."""
+    """Окно «Настройки (IT)»: сайты, уровень, аналитики. Города — общие, в главном меню."""
     levels = levels_summary(chat["junior_levels"], JUNIOR_LEVELS) or "любой"
-    text = f"<b>Настройки (IT)</b>\n\nУровень: <b>{levels}</b>"
-    kb = [[{"text": "Изменить уровень", "callback_data": "jlvls"}],
-          [{"text": mark(chat["analyst"], "Только аналитики"), "callback_data": "analyst"}]]
+    text = (f"<b>Настройки (IT)</b>\n\nСайты: <b>{sources_summary(chat['junior_sites'])}</b>\n"
+            f"Уровень: <b>{levels}</b>")
+    kb = [[{"text": "Сайты", "callback_data": "jsites"}, {"text": "Изменить уровень", "callback_data": "jlvls"}],
+          [{"text": mark(chat["analyst"], "Только аналитики"), "callback_data": "analyst"}],
+          BACK_SET]
+    return text, kb
+
+
+def junior_sites_view(chat):
     sites = [{"text": mark(key in chat["junior_sites"], name), "callback_data": f"jsite:{key}"}
              for key, name in JUNIOR_SITES.items()]
-    kb += [sites[i:i + 2] for i in range(0, len(sites), 2)]
-    kb.append(BACK_SET)
-    return text, kb
+    return "<b>Сайты</b>", [*(sites[i:i + 2] for i in range(0, len(sites), 2)), BACK_IT]
 
 
 def categories_view(chat):
@@ -2261,21 +2265,22 @@ class Bot:
             page = max(0, int(data.split(":", 1)[1] or 0))
             self.tg.edit(chat_id, message_id, *history_view(self.store, chat_id, page))
             return
-        if data in ("jset", "analyst") or data.startswith("jsite:"):
-            note = None
+        if data in ("jset", "analyst"):
             if data == "analyst":
                 self.store.update_chat(chat_id, reset_baseline=False, reset_it=True, analyst=0 if chat["analyst"] else 1)
-            elif data.startswith("jsite:"):
-                key = data.split(":", 1)[1]
-                if key in JUNIOR_SITES:
-                    sites = chat["junior_sites"]
-                    sites = [x for x in sites if x != key] if key in sites else sites + [key]
-                    self.store.update_chat(chat_id, reset_baseline=False, reset_it=True, junior_sites=sites)
-                    if not sites and chat["it_active"]:
-                        self.store.update_chat(chat_id, reset_baseline=False, it_active=0)
-                        note = "Сайты не выбраны — IT на паузе"
-            answer(note)
+            answer()
             self.tg.edit(chat_id, message_id, *junior_view(self.store.get_chat(chat_id)))
+            return
+        if data == "jsites" or data.startswith("jsite:"):
+            key, sites, note = data.partition(":")[2], chat["junior_sites"], None
+            if key in JUNIOR_SITES:
+                sites = [x for x in sites if x != key] if key in sites else sites + [key]
+                self.store.update_chat(chat_id, reset_baseline=False, reset_it=True, junior_sites=sites)
+                if not sites and chat["it_active"]:
+                    self.store.update_chat(chat_id, reset_baseline=False, it_active=0)
+                    note = "Сайты не выбраны — IT на паузе"
+            answer(note)
+            self.tg.edit(chat_id, message_id, *junior_sites_view(self.store.get_chat(chat_id)))
             return
         if data == "jlvls" or data.startswith("jlvl:"):
             key, levels = data.partition(":")[2], chat["junior_levels"]
