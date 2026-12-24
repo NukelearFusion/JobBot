@@ -6,8 +6,8 @@
 Только стандартная библиотека Python 3.9+, ничего ставить не нужно.
 
 Запуск:
-    1. Создайте бота у @BotFather и получите токен.
-    2. Впишите в файл .env рядом со скриптом токен и свой Telegram ID:
+    1. Создай бота у @BotFather и получи токен.
+    2. Впиши в файл .env рядом со скриптом токен и свой Telegram ID:
        BOT_TOKEN=123456:AA...
        ALLOWED_USERS=123456789
     3. python3 olx_jobs_bot.py
@@ -1798,12 +1798,12 @@ def ai_edit_view(chat, field, error=""):
     """Ввод одного поля окна «Gemini». Сам ключ никогда не показываем."""
     value = chat[field]
     if field == "gemini_key":
-        body = "Отправьте ключ. Получить бесплатно: aistudio.google.com/apikey"
+        body = "Отправь ключ. Получить бесплатно: aistudio.google.com/apikey"
     elif field == "about_me":
         body = (f"<code>{html.escape(value)}</code>\n\n" if value else "") + (
-            "Отправьте пару слов об опыте и навыках в IT. На поиск не влияет.")
+            "Отправь пару слов об опыте и навыках в IT. На поиск не влияет.")
     else:
-        body = f"<pre>{html.escape(value or EXPLAIN_PROMPT)}</pre>\n\nОтправьте новый промпт."
+        body = f"<pre>{html.escape(value or EXPLAIN_PROMPT)}</pre>\n\nОтправь новый промпт."
     text = f"<b>{AI_FIELDS[field][0]}</b>\n\n" + (f"{error}\n" if error else "") + body
     kb = []
     if value:
@@ -1887,10 +1887,10 @@ def reqs_view(chat):
 def not_ready(chat, it=False):
     """Чего не хватает для рассылки (it — рассылки IT); None — всё выбрано."""
     if it:
-        return None if chat["junior_sites"] else "Сначала выберите сайт в «Настройках (IT)»"
+        return None if chat["junior_sites"] else "Сначала выбери сайт в «Настройках (IT)»"
     if not chat["categories"]:
-        return "Сначала выберите категорию"
-    return None if chat["sources"] else "Сначала выберите сайт"
+        return "Сначала выбери категорию"
+    return None if chat["sources"] else "Сначала выбери сайт"
 
 
 def search_view(chat):
@@ -2170,7 +2170,7 @@ class Bot:
             self.say(chat_id, *apps_view(self.store, chat_id, 0))
         elif cmd == "/junior":
             if chat_id in self.searching:
-                self.say(chat_id, "Поиск уже идёт, подождите")
+                self.say(chat_id, "Поиск уже идёт, подожди")
             else:
                 self.start_junior(chat_id)
         elif cmd == "/add":
@@ -2284,7 +2284,7 @@ class Bot:
             if not chat["junior_sites"]:
                 return answer(not_ready(chat, it=True))
             if chat_id in self.searching:
-                return answer("Поиск уже идёт, подождите")
+                return answer("Поиск уже идёт, подожди")
             answer("Ищу джун-вакансии…")
             self.start_junior(chat_id)
             return
@@ -2350,9 +2350,9 @@ class Bot:
             if key not in CATEGORIES:
                 return answer()
             if chat_id in self.searching:
-                return answer("Поиск уже идёт, подождите")
+                return answer("Поиск уже идёт, подожди")
             if not chat["sources"]:
-                return answer("Сначала выберите сайт")
+                return answer("Сначала выбери сайт")
             answer(f"Ищу: {CATEGORIES[key][0]}…")
             self.tg.edit(chat_id, message_id, settings_text(chat), settings_keyboard(chat))
             self.searching.add(chat_id)
@@ -2425,7 +2425,7 @@ class Bot:
         oid = int(arg)
         desc = self.load_desc(msg, oid)
         if not desc:
-            return answer(f"Описание не загрузилось, откройте на {site_name(offer_from_message(msg)[1])}")
+            return answer(f"Описание не загрузилось, открой на {site_name(offer_from_message(msg)[1])}")
         translated = True
         if not desc["ru"]:
             answer("Перевожу…")
@@ -2472,7 +2472,7 @@ class Bot:
         title, url = offer_from_message(msg)
         desc = self.load_desc(msg, oid)
         if not desc:
-            return answer(f"Описание не загрузилось, откройте на {site_name(url)}")
+            return answer(f"Описание не загрузилось, открой на {site_name(url)}")
         text = self.store.get_explain(chat_id, oid)
         if not text:
             try:
@@ -2481,11 +2481,11 @@ class Bot:
                 log.warning("Gemini %s ошибка: %s", oid, e)
                 if e.code in (400, 401, 403):
                     return answer("Ключ не подошёл: Настройки → Gemini")
-                return answer("Лимит Gemini исчерпан, попробуйте позже" if e.code == 429
+                return answer("Лимит Gemini исчерпан, попробуй позже" if e.code == 429
                               else f"Gemini не ответил ({e.code})")
             except Exception as e:
                 log.warning("Gemini %s ошибка: %s", oid, e)
-                return answer("Gemini не ответил, попробуйте позже")
+                return answer("Gemini не ответил, попробуй позже")
             if not text:
                 return answer("Gemini вернул пустой ответ")
             self.store.save_explain(chat_id, oid, text)
@@ -2511,7 +2511,7 @@ class Bot:
             deleted = self.tg.call("deleteMessage", chat_id=chat_id, message_id=message_id)
             error = check_gemini_key(text)
             if not deleted:
-                self.say(chat_id, "Удалите своё сообщение с ключом: у бота не вышло.")
+                self.say(chat_id, "Удали своё сообщение с ключом: у бота не вышло.")
         elif len(text) > limit:
             error = f"Слишком длинно: {len(text)} знаков, можно до {limit}."
         if not error:
@@ -2617,7 +2617,7 @@ class Bot:
         elif action == "n":
             answer()
             self.awaiting[chat_id] = ("note", oid, message_id, page)
-            footer = "\n\n<b>Отправьте текст заметки.</b>"
+            footer = "\n\n<b>Отправь текст заметки.</b>"
             self.tg.edit(chat_id, message_id, app_card(app, page, footer)[0],
                          [[{"text": "Отмена", "callback_data": f"app:v:{oid}:{page}"}]])
         elif action == "d":
@@ -2684,7 +2684,7 @@ class Bot:
         if not self.store.get_app(chat_id, oid):
             return
         self.store.set_app(chat_id, oid, note=text[:NOTE_MAX])
-        # карточку с подсказкой «напишите заметку» заменяем свежей под сообщением пользователя
+        # карточку с подсказкой «напиши заметку» заменяем свежей под сообщением пользователя
         self.tg.call("deleteMessage", chat_id=chat_id, message_id=card_id)
         self.say(chat_id, *app_card(self.store.get_app(chat_id, oid), page))
 
@@ -2779,7 +2779,7 @@ class Bot:
                 time.sleep(BURST_PAUSE)
         except Exception as e:
             log.warning("Поиск %s/%s ошибка: %s", chat_id, key, e)
-            self.say(chat_id, "Не удалось получить вакансии. Попробуйте позже.")
+            self.say(chat_id, "Не удалось получить вакансии. Попробуй позже.")
         finally:
             self.searching.discard(chat_id)
 
@@ -2852,7 +2852,7 @@ class Bot:
                 time.sleep(BURST_PAUSE)
         except Exception as e:
             log.warning("Джун %s ошибка: %s", chat_id, e)
-            self.say(chat_id, "Не удалось получить вакансии. Попробуйте позже.")
+            self.say(chat_id, "Не удалось получить вакансии. Попробуй позже.")
         finally:
             self.searching.discard(chat_id)
 
@@ -3065,9 +3065,9 @@ class Bot:
     def run(self):
         me = self.tg.call("getMe")
         if not me:
-            raise SystemExit("Не удалось подключиться к Telegram. Проверьте BOT_TOKEN и интернет.")
+            raise SystemExit("Не удалось подключиться к Telegram. Проверь BOT_TOKEN и интернет.")
         if not ALLOWED_USERS:
-            log.warning("ALLOWED_USERS в .env пуст: напишите боту, он пришлёт ID, который туда вписать.")
+            log.warning("ALLOWED_USERS в .env пуст: напиши боту, он пришлёт ID, который туда вписать.")
         log.info("Бот @%s запущен. Проверка сайтов каждые %d с.", me.get("username"), POLL_INTERVAL)
         self.tg.call("setMyCommands", commands=[
             {"command": "settings", "description": "Города, категории, фильтр"},
@@ -3085,10 +3085,10 @@ class Bot:
 
 def main():
     if not re.fullmatch(r"\d+:[\w-]{30,}", BOT_TOKEN, re.A):
-        raise SystemExit("Нет токена. Впишите токен от @BotFather в файл .env рядом со скриптом: BOT_TOKEN=123456:AA...")
+        raise SystemExit("Нет токена. Впиши токен от @BotFather в файл .env рядом со скриптом: BOT_TOKEN=123456:AA...")
     if "--check" in sys.argv:  # start.bat проверяет настройки до того, как свернуть окно
         if not Telegram(BOT_TOKEN).call("getMe"):
-            raise SystemExit("Не удалось подключиться к Telegram. Проверьте BOT_TOKEN и интернет.")
+            raise SystemExit("Не удалось подключиться к Telegram. Проверь BOT_TOKEN и интернет.")
         return
     Bot(Telegram(BOT_TOKEN), Storage(DB_PATH)).run()
 

@@ -18,7 +18,7 @@ if not defined PY (
 
 if not exist ".env" (
     copy ".env.example" ".env" >nul
-    echo Впишите токен бота в открывшийся файл и сохраните его. Потом вернитесь в это окно.
+    echo Впиши токен бота в открывшийся файл и сохрани его. Потом вернись в это окно.
     start "" notepad ".env"
     pause
 )
@@ -56,7 +56,7 @@ rem Это окно открыто со старым PATH, берём новый
 for /f "delims=" %%p in ('powershell -NoProfile -Command "[Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')"') do set "PATH=%%p"
 call :find_python
 if not defined PY (
-    echo Python не установился. Скачайте его с открывшейся страницы, установите и запустите start.bat ещё раз.
+    echo Python не установился. Скачай его с открывшейся страницы, установи и запусти start.bat ещё раз.
     start "" "https://www.python.org/downloads/"
     exit /b
 )
