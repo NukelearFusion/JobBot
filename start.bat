@@ -2,7 +2,7 @@
 chcp 65001 >nul
 cd /d "%~dp0Files"
 
-powershell -NoProfile -Command "if (Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*olx_jobs_bot.py*' -and $_.ProcessId -ne $PID }) { exit 1 }"
+powershell -NoProfile -Command "if (Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^py(thon)?w?[\d.-]*\.exe$' -and $_.CommandLine -like '*olx_jobs_bot.py*' }) { exit 1 }"
 if errorlevel 1 (
     echo Бот уже запущен.
     ping -n 4 127.0.0.1 >nul

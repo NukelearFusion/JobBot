@@ -219,6 +219,14 @@ class Storage:
                     ts       REAL    NOT NULL,
                     PRIMARY KEY (chat_id, offer_id)
                 );
+                -- подошло, но ещё не отправлено: лежит в базе, чтобы не пропасть, если бота остановят
+                CREATE TABLE IF NOT EXISTS queue (
+                    chat_id  INTEGER NOT NULL,
+                    it       INTEGER NOT NULL,  -- 1 — рассылка IT
+                    offer_id INTEGER NOT NULL,
+                    offer    TEXT    NOT NULL,  -- вакансия целиком, JSON
+                    PRIMARY KEY (chat_id, it, offer_id)
+                );
                 -- вакансии, которые бот прислал сам (для кнопки «История»)
                 CREATE TABLE IF NOT EXISTS history (
                     chat_id  INTEGER NOT NULL,
@@ -399,8 +407,8 @@ class Storage:
         return {r[0] for r in rows}
 
     def mark_seen(self, chat_id, offer_ids, it=False):
-        """Пока вакансия висит на сайте, раз в сутки обновляем ts: иначе cleanup() её забудет
-        и через месяц она придёт как новая."""
+        """Отмечает просмотренное и убирает его из очереди. Пока вакансия висит на сайте, раз в сутки
+        обновляем ts: иначе cleanup() её забудет и через месяц она придёт как новая."""
         now = time.time()
         with self.lock:
             self.db.executemany(
@@ -408,6 +416,8 @@ class Storage:
                 "ON CONFLICT (chat_id, offer_id) DO UPDATE SET ts=excluded.ts WHERE excluded.ts - ts > 86400",
                 [(chat_id, oid, now) for oid in offer_ids],
             )
+            self.db.executemany("DELETE FROM queue WHERE chat_id=? AND it=? AND offer_id=?",
+                                [(chat_id, int(it), oid) for oid in offer_ids])
             self.db.commit()
 
     def last_seen(self, chat_id, it=False):
@@ -417,11 +427,23 @@ class Storage:
                 f"SELECT offer_id / {PRACUJ_ID_BASE}, MAX(ts) FROM {'it_seen' if it else 'seen'} "
                 "WHERE chat_id=? GROUP BY 1", (chat_id,)).fetchall())
 
-    def forget_seen(self, chat_id, offer_ids, it=False):
+    def set_queue(self, chat_id, offers, it=False):
+        """Заменяет очередь на {id: вакансия}. Отправленное убирает из неё mark_seen()."""
+        rows = [(chat_id, int(it), oid, json.dumps(o, default=list)) for oid, o in offers.items()]  # levels — set
         with self.lock:
-            self.db.executemany(f"DELETE FROM {'it_seen' if it else 'seen'} WHERE chat_id=? AND offer_id=?",
-                                [(chat_id, oid) for oid in offer_ids])
+            self.db.execute("DELETE FROM queue WHERE chat_id=? AND it=?", (chat_id, int(it)))
+            self.db.executemany("INSERT INTO queue (chat_id, it, offer_id, offer) VALUES (?, ?, ?, ?)", rows)
             self.db.commit()
+
+    def get_queue(self, chat_id, it=False):
+        with self.lock:
+            rows = self.db.execute("SELECT offer_id, offer FROM queue WHERE chat_id=? AND it=?",
+                                   (chat_id, int(it))).fetchall()
+        offers = {oid: json.loads(offer) for oid, offer in rows}
+        for o in offers.values():
+            if "levels" in o:
+                o["levels"] = set(o["levels"])
+        return offers
 
     def add_sent(self, chat_id, n):
         with self.lock:
@@ -1258,7 +1280,7 @@ def pick(offers, count, blocked, posting=None):
     if not blocked:
         return offers[:count]
     found = []
-    for i in range(0, min(len(offers), 40), 8):
+    for i in range(0, min(len(offers), max(count, 40)), 8):
         part = offers[i:i + 8]
         fill_dates([o for o in part if o.get("source") in BOARDS and not o.get("description")], posting)
         found += [o for o in part if not blocked & offer_requirements(o)]
@@ -1517,7 +1539,7 @@ def description_text(offer):
 
 
 TRANSLATE_URL = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=ru&dt=t"
-TRANSLATE_CHUNK = 1800  # символов в одном запросе к переводчику
+TRANSLATE_CHUNK = 10000  # символов в одном запросе к переводчику (проверено: берёт и 15 000)
 
 
 def translate_ru(text):
@@ -2069,7 +2091,6 @@ class Bot:
         self.store = store
         self.offset = None
         self.searching = set()  # чаты, где сейчас идёт поиск
-        self.left = {}          # (чат, рассылка IT?) -> {id: вакансия}: не поместилось в прошлую проверку
         self.again = {}         # (чат, рассылка IT?) -> id со страниц, после которых был сбой: листаем их заново
         # Ждём текст от пользователя: chat_id -> ("note", offer_id, id карточки, страница списка)
         # или ("ai", поле из AI_FIELDS, id окна)
@@ -2956,9 +2977,8 @@ class Bot:
         base, since = ("it_base", "it_since") if it else ("needs_base", "since_ts")
         matches, levels = (it_matches, "junior_levels") if it else (offer_matches, "levels")
         self.again[(chat_id, it)] = {oid for oid, o in offers.items() if o.get("partial")}
-        left = self.left.pop((chat_id, it), {})
         if not chat[base]:  # иначе настройки сменили, и ждавшее могло перестать подходить
-            offers = {**left, **offers}
+            offers = {**self.store.get_queue(chat_id, it), **offers}
         skip = self.store.seen_ids(chat_id, it) | self.store.sent_ids(chat_id)
         fresh = [o for o in offers.values() if o["id"] not in skip]
         start = chat[since] - 300
@@ -2972,19 +2992,36 @@ class Bot:
             fill_dates([o for o in fresh if not o.get("createdTime")])
             # старое объявление, всплывшее из-за поднятия, не шлём
             fresh = [o for o in fresh if not o.get("createdTime") or latest_time(o["createdTime"]) >= start]
-        fresh = [o for o in fresh if matches(o, chat)]
+
+        def fits(o):
+            try:
+                return matches(o, chat)
+            except Exception:  # одно непонятное объявление не должно останавливать всю рассылку
+                log.exception("Чат %s: вакансия %s не разобралась", chat_id, o["id"])
+                return False
+
+        fresh = [o for o in fresh if fits(o)]
         fresh.sort(key=lambda o: parse_time(o.get("createdTime")))
         fresh = dedup(fresh)
-        # что не помещается в MAX_PER_CYCLE, ждёт следующей проверки; остальное увиденное отмечаем сразу,
-        # даже если оно не подходит под фильтр
-        left = {oid: offers[oid] for o in fresh[MAX_PER_CYCLE:] for oid in o["copies"]}
-        self.left[(chat_id, it)] = left
-        self.store.mark_seen(chat_id, [oid for oid in offers if oid not in left], it)
-        fresh = pick(fresh[:MAX_PER_CYCLE], MAX_PER_CYCLE, blocked_reqs(chat, levels))
+        # подошедшее лежит в очереди, пока не отправится: если бота остановят, пропадёт связь или вакансий больше
+        # MAX_PER_CYCLE, остальное придёт в следующую проверку. Прочее отмечаем сразу, чтобы не разбирать снова
+        queue = {oid: offers[oid] for o in fresh for oid in o["copies"]}
+        self.store.set_queue(chat_id, queue, it)
+        self.store.mark_seen(chat_id, [oid for oid in offers if oid not in queue], it)
+        batch = fresh[:MAX_PER_CYCLE]
+        fresh = pick(batch, MAX_PER_CYCLE, blocked_reqs(chat, levels))
+        picked = {o["id"] for o in fresh}
+        self.store.mark_seen(chat_id, [oid for o in batch if o["id"] not in picked for oid in o["copies"]], it)
 
         sent = 0
-        for i, o in enumerate(fresh):
-            if self.send_offer(chat_id, o) is not None:
+        for o in fresh:
+            try:
+                ok = self.send_offer(chat_id, o) is not None
+            except Exception:  # непонятное объявление пропускаем, остальные придут
+                log.exception("Чат %s: вакансия %s не отправилась", chat_id, o["id"])
+                self.store.mark_seen(chat_id, o["copies"], it)
+                continue
+            if ok:
                 self.store.add_history(chat_id, o)
                 if it:  # «Джун» её уже не покажет, а отклик попадёт в список IT
                     for oid in o["copies"]:
@@ -2996,10 +3033,8 @@ class Bot:
                 log.info("Чат %s: нет доступа, поставлен на паузу", chat_id)
                 break
             elif not self.tg.last_error or self.tg.last_error[0] >= 500:
-                # Telegram недоступен — пришлём в следующую проверку
-                self.store.forget_seen(chat_id, [x["id"] for x in fresh[i:]], it)
-                left.update((x["id"], x) for x in fresh[i:])
-                break
+                break  # Telegram недоступен — остальное ждёт в очереди
+            self.store.mark_seen(chat_id, o["copies"], it)
             time.sleep(1.1)  # лимит Telegram ~1 сообщение/сек в чат
         if sent:
             self.store.add_sent(chat_id, sent)
