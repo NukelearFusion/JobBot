@@ -184,6 +184,21 @@ class Window(AuditTest):
         self.assertEqual(self.web.gemini, [])
 
 
+class HistoryMenu(AuditTest):
+    def test_history_holds_saved_applications_and_parser_history(self):
+        self.press("histmenu")
+        self.assertEqual(self.tg.windows[-1][0], "<b>История</b>")
+        self.assertEqual(list(self.buttons()), ["Интересно", "Мои отклики", "История парсера", "‹ Меню"])
+        self.press("hist:0")
+        self.assertEqual(self.buttons()["‹ История"], "histmenu")
+
+    def test_main_menu_has_history_instead_of_saved_and_applications(self):
+        texts = [btn["text"] for row in b.settings_keyboard(self.store.get_chat(OWNER)) for btn in row]
+        self.assertIn("История", texts)
+        self.assertNotIn("Интересно", texts)
+        self.assertNotIn("Мои отклики", texts)
+
+
 class Access(AuditTest):
     def test_only_owner_sees_and_runs_it(self):
         self.press("set", user=OTHER)

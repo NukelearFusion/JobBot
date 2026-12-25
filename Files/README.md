@@ -39,8 +39,8 @@ Don't give `.env` and `olx_bot.db` to anyone: your token, key and applications a
   The key, «О себе» (about you) and the prompt are in **Настройки → Gemini**, every chat has its own.
   «О себе» is your IT experience: only IT jobs are judged by it, it doesn't affect the search.
 - **Откликнулся / Интересно / Не интересно** (applied / interesting / not interested): take the job out of the chat. Applications get statuses, notes and a reminder after 7 days.
-- **Интересно** in the menu: saved jobs. They open in full, and you can mark one as applied or remove it right there.
-- **История**: the last 30 days. **Свежие вакансии**: the 5 newest non-IT jobs in a category.
+- **История** in the menu opens three things: **Интересно** (saved jobs, they open in full, and you can mark one as applied or remove it right there), **Мои отклики** (applications) and **История парсера** (jobs the bot sent, the last 30 days).
+- **Свежие вакансии**: the 5 newest non-IT jobs in a category.
 - **IT**: 5 fresh IT jobs right now. Nothing you've already got. IT applications are kept separately in **Мои отклики → IT**.
 - **Настройки → Скан**: checks whether a site still works, one site or all of them (**Полный скан**). You get the status and how many jobs are on the first page for Warsaw (your cities and filters don't matter here). Nothing is sent or marked as seen.
   A site changed and the bot can't read it: Gemini says what broke and suggests a diff. The bot never changes its own code. No Gemini key, no diagnosis, but the check still works.

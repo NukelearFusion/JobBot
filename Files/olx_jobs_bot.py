@@ -2010,13 +2010,13 @@ def settings_keyboard(chat):
         [{"text": f"{'Пауза' if chat['it_active'] else 'Запуск'} (IT)", "callback_data": "ittoggle"}],
         [{"text": f"{'Пауза' if chat['active'] else 'Запуск'} (другая работа)", "callback_data": "toggle"}],
         [{"text": "Свежие вакансии", "callback_data": "search"}, {"text": "IT", "callback_data": "junior"}],
-        [{"text": "Интересно", "callback_data": "likes:0"}],
-        [{"text": "Настройки", "callback_data": "set"}, {"text": "Мои отклики", "callback_data": "myapps"}],
-        [{"text": "История", "callback_data": "hist:0"}, {"text": "Очистить чат", "callback_data": "clear"}],
+        [{"text": "Настройки", "callback_data": "set"}, {"text": "История", "callback_data": "histmenu"}],
+        [{"text": "Очистить чат", "callback_data": "clear"}],
     ]
 
 
 BACK = [{"text": "‹ Меню", "callback_data": "menu"}]
+BACK_HIST = [{"text": "‹ История", "callback_data": "histmenu"}]
 BACK_SET = [{"text": "‹ Настройки", "callback_data": "set"}]
 BACK_GEN = [{"text": "‹ Настройки (другая работа)", "callback_data": "gen"}]
 BACK_IT = [{"text": "‹ Настройки (IT)", "callback_data": "jset"}]
@@ -2024,8 +2024,17 @@ BACK_APPS = [{"text": "‹ Мои отклики", "callback_data": "myapps"}]
 
 MYAPPS_VIEW = ("<b>Мои отклики</b>", [
     [{"text": "Все", "callback_data": "apps:0"}, {"text": "IT", "callback_data": "apps:0j"}],
-    BACK,
+    BACK_HIST,
 ])
+
+
+def hist_menu_view():
+    """Окно «История»: сохранённое, отклики и история парсера."""
+    return "<b>История</b>", [
+        [{"text": "Интересно", "callback_data": "likes:0"}, {"text": "Мои отклики", "callback_data": "myapps"}],
+        [{"text": "История парсера", "callback_data": "hist:0"}],
+        BACK,
+    ]
 
 
 def is_owner(chat_id):
@@ -2199,9 +2208,9 @@ def search_view(chat):
 def history_view(store, chat_id, page):
     total, rows = store.get_history(chat_id, page * HISTORY_PAGE, HISTORY_PAGE)
     if not total:
-        return "<b>История</b>\n\nПока пусто.", [BACK]
+        return "<b>История парсера</b>\n\nПока пусто.", [BACK_HIST]
     pages = (total + HISTORY_PAGE - 1) // HISTORY_PAGE
-    lines = [f"<b>История</b> · {total}" + (f" · стр. {page + 1}/{pages}" if pages > 1 else "") + "\n"]
+    lines = [f"<b>История парсера</b> · {total}" + (f" · стр. {page + 1}/{pages}" if pages > 1 else "") + "\n"]
     for i, r in enumerate(rows, start=page * HISTORY_PAGE + 1):
         when = datetime.fromtimestamp(r["ts"]).strftime("%d.%m %H:%M")
         lines.append(f'{i}. <a href="{html.escape(r["url"])}">{html.escape(r["title"])}</a> · {when}')
@@ -2210,7 +2219,7 @@ def history_view(store, chat_id, page):
         nav.append({"text": "‹ Новее", "callback_data": f"hist:{page - 1}"})
     if page < pages - 1:
         nav.append({"text": "Старее ›", "callback_data": f"hist:{page + 1}"})
-    return "\n".join(lines), ([nav] if nav else []) + [BACK]
+    return "\n".join(lines), ([nav] if nav else []) + [BACK_HIST]
 
 
 # ---- трекер откликов ----
@@ -2329,7 +2338,7 @@ def app_card(app, page, footer=""):
 def likes_view(store, chat_id, page):
     total, rows = store.list_likes(chat_id, page * HISTORY_PAGE, HISTORY_PAGE)
     if not total:
-        return "<b>Интересно</b>\n\nПока пусто.", [BACK]
+        return "<b>Интересно</b>\n\nПока пусто.", [BACK_HIST]
     pages = (total + HISTORY_PAGE - 1) // HISTORY_PAGE
     if not rows:  # страница опустела: с неё всё разобрали
         return likes_view(store, chat_id, pages - 1)
@@ -2343,7 +2352,7 @@ def likes_view(store, chat_id, page):
         nav.append({"text": "‹ Новее", "callback_data": f"likes:{page - 1}"})
     if page < pages - 1:
         nav.append({"text": "Старее ›", "callback_data": f"likes:{page + 1}"})
-    return "\n".join(lines), kb + ([nav] if nav else []) + [BACK]
+    return "\n".join(lines), kb + ([nav] if nav else []) + [BACK_HIST]
 
 
 def like_card(app, page):
@@ -2511,6 +2520,10 @@ class Bot:
         self.awaiting.pop(chat_id, None)  # ушли на другой экран — ввод отменён
 
         # ---- экраны поверх меню: история, поиск, очистка ----
+        if data == "histmenu":
+            answer()
+            self.tg.edit(chat_id, message_id, *hist_menu_view())
+            return
         if data.startswith("hist:"):
             answer()
             page = max(0, int(data.split(":", 1)[1] or 0))
