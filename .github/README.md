@@ -1,41 +1,45 @@
 # JobBot
 
-Бот в телеге, который сам ищет работу в Варшаве, Познани, Вроцлаве и Кракове: OLX, Pracuj, RocketJobs и IT-сайты. Вышла новая вакансия — прислал тебе.
+A Telegram bot that hunts for jobs in Warsaw, Poznań, Wrocław and Kraków for you: OLX, Pracuj, RocketJobs and IT job boards. A new job comes out, the bot sends it to you.
 
-Общего бота нет. Ставишь себе своего, он работает на твоём компе и пишет только тебе.
+There's no shared bot. You set up your own, it runs on your PC and writes only to you. It speaks Russian, so the button names below are in Russian too.
 
-## Создай бота
+## Create a bot
 
-Открой в телеге [@BotFather](https://t.me/BotFather).
+Open [@BotFather](https://t.me/BotFather) in Telegram.
 
-1. Отправь `/newbot`.
-2. Напиши имя, любое.
-3. Напиши ник, в конце обязательно `bot`. Например, `vasya_rabota_bot`.
-4. Скопируй токен, он выглядит как `123456789:AAH...`. Никому его не давай: у кого токен, у того и бот.
+1. Send `/newbot`.
+2. Type a name, anything goes.
+3. Type a username, it has to end with `bot`. For example, `vasya_job_bot`.
+4. Copy the token, it looks like `123456789:AAH...`. Don't give it to anyone: whoever has the token has the bot.
 
-## Запусти
+## Run it
 
-Нужна Windows. Больше ничего заранее ставить не надо: Python скачается сам.
+You need Windows. Nothing to install up front: Python downloads itself.
 
-1. Скачай репозиторий и распакуй.
-2. Запусти `start.bat`. Если на компе нет Python, он спросит, установить ли: жми `Y`, он установится сам.
-3. Потом сам откроется блокнот с настройками (`Files\.env`, `start.bat` создаёт его сам, ничего переименовывать не надо). Сотри пример после `BOT_TOKEN=`, вставь свой токен, сохрани (`Ctrl+S`). Вернись в чёрное окно и нажми любую клавишу: бот запустится.
-4. Напиши своему боту `/start`. Он пришлёт твой ID, скопируй его.
-5. Снова открой блокнотом `Files\.env`, вставь ID после `ALLOWED_USERS=`, сохрани. Потом `stop.bat` и снова `start.bat`.
-6. Опять `/start`: выбери город, можно несколько, и жми **Запуск (IT)**, **Запуск (другая работа)** или обе сразу. Для другой работы сначала выбери в настройках категории.
+1. Download the repo and unzip it.
+2. Run `start.bat`. If there's no Python on your PC, it asks whether to install it: press `Y` and it does the rest.
+3. Notepad opens with the settings (`Files\.env`, `start.bat` creates it, nothing to rename). Delete the sample after `BOT_TOKEN=`, paste your token, save (`Ctrl+S`). Go back to the black window and press any key: the bot starts.
+4. Send your bot `/start`. It replies with your ID, copy it.
+5. Open `Files\.env` in Notepad again, paste the ID after `ALLOWED_USERS=`, save. Then `stop.bat` and `start.bat` again.
+6. `/start` once more: pick a city, or several, and hit **Запуск (IT)**, **Запуск (другая работа)** (non-IT jobs) or both. For non-IT jobs pick categories in the settings first.
 
-Комп выключен — бот спит. Остановить самому — `stop.bat`.
+PC is off, the bot is asleep. To stop it yourself, run `stop.bat`.
 
-## Объяснение вакансий
+## Job explanations
 
-Кнопка «Объяснение» коротко говорит, что за работа и стоит ли идти. Для неё нужен бесплатный ключ: возьми [здесь](https://aistudio.google.com/apikey) и отправь боту в **Настройки → Gemini → Ключ API**.
+The «Объяснение» button tells you in short what the job is and whether it's worth it. It needs a free key: get one [here](https://aistudio.google.com/apikey) and send it to the bot in **Настройки → Gemini → Ключ API**.
 
-Ищешь работу в IT — расскажи о своём опыте, и бот будет смотреть, подходит ли тебе вакансия: **Настройки → Gemini → О себе**, и следующим сообщением пара слов про опыт и навыки. Например:
+Looking for an IT job? Tell the bot about your experience and it will check whether the job suits you: **Настройки → Gemini → О себе**, then a few words about your experience and skills in the next message. For example:
 
-> Учусь на программиста, знаю Python и SQL, коммерческого опыта нет. Польский B1, английский B2.
+> Studying programming, know Python and SQL, no commercial experience. Polish B1, English B2.
 
-На поиск и на вакансии не из IT это не влияет: там всё решают настройки.
+It doesn't affect the search or non-IT jobs: only the settings matter there.
 
-Что-то поменялось — зайди туда же и отправь заново, старое заменится. Этот текст уходит в Gemini, так что без паспортов и адресов.
+Something changed? Go there and send it again, the old text gets replaced. It goes to Gemini, so no passport numbers or addresses.
 
-Что ещё умеет и как запустить без Windows — [тут](/Files/README.md).
+## A site went quiet
+
+**Настройки → Проверка сайтов** checks one site or all of them and shows how many jobs the bot sees there. If a site changed and the bot can't read it anymore, Gemini says what broke and suggests a fix. The bot never changes its own code.
+
+What else it can do and how to run it without Windows: [here](/Files/README.md).

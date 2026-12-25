@@ -1,69 +1,75 @@
 # JobBot
 
-Telegram-бот, присылает новые вакансии с olx.pl, pracuj.pl, RocketJobs и IT-сайтов (Варшава, Познань, Вроцлав, Краков).
-Каждый запускает бота у себя: свой бот в Telegram, свой ключ Gemini, свои настройки и база.
-Один файл, нужен только Python 3.9+, `start.bat` установит его сам.
+A Telegram bot that sends you new jobs from olx.pl, pracuj.pl, RocketJobs and IT job boards (Warsaw, Poznań, Wrocław, Kraków).
+Everyone runs their own: your Telegram bot, your Gemini key, your settings and database.
+One file, all it needs is Python 3.9+, and `start.bat` installs that for you. The bot speaks Russian, so the button names below are in Russian too.
 
-## Как запустить у себя (Windows)
+## How to run it (Windows)
 
-1. В Telegram написать **@BotFather**, отправить `/newbot`, придумать имя и скопировать токен.
-2. На странице репозитория нажать **Code → Download ZIP** и распаковать.
-3. Запустить `start.bat`. Если нет Python 3.9+, он предложит установить его: `Y` — да, `N` — нет.
-   Ставится через winget, только для текущего пользователя. Не получилось — откроется страница python.org.
-4. `start.bat` сам создаст файл `Files\.env` и откроет его в блокноте: вписать токен после `BOT_TOKEN=`, сохранить, вернуться в окно `start.bat` и нажать любую клавишу.
-5. Написать своему боту `/start`. Он пришлёт твой ID: вписать его после `ALLOWED_USERS=` в `Files\.env`,
-   затем `stop.bat` и `start.bat`. Боту отвечает только тот, чей ID в этой строке.
-6. Выбрать один или несколько городов и нажать **Запуск (IT)**, **Запуск (другая работа)** или обе кнопки: рассылки работают отдельно, у каждой свои настройки.
-   Для другой работы сначала выбрать категории: **Настройки → Настройки (другая работа)**.
-7. Для кнопки «Объяснение»: **Настройки → Gemini → Ключ API**, отправить свой ключ.
-   Бесплатный ключ: [aistudio.google.com/apikey](https://aistudio.google.com/apikey).
+1. Message **@BotFather** in Telegram, send `/newbot`, pick a name and copy the token.
+2. On the repo page click **Code → Download ZIP** and unzip it.
+3. Run `start.bat`. If there's no Python 3.9+, it offers to install it: `Y` for yes, `N` for no.
+   It installs with winget, for the current user only. If that fails, the python.org page opens.
+4. `start.bat` creates `Files\.env` and opens it in Notepad: paste the token after `BOT_TOKEN=`, save, go back to the `start.bat` window and press any key.
+5. Send your bot `/start`. It replies with your ID: put it after `ALLOWED_USERS=` in `Files\.env`,
+   then `stop.bat` and `start.bat`. The bot only answers people whose ID is on that line.
+6. Pick one or more cities and hit **Запуск (IT)**, **Запуск (другая работа)** or both: the two feeds are separate, each has its own settings.
+   For non-IT jobs pick categories first: **Настройки → Настройки (другая работа)**.
+7. For the «Объяснение» button: **Настройки → Gemini → Ключ API**, send your key.
+   Free key: [aistudio.google.com/apikey](https://aistudio.google.com/apikey).
 
-Без Windows: `cd Files`, скопировать `.env.example` в `.env`, заполнить, `python3 olx_jobs_bot.py`.
+Without Windows: `cd Files`, copy `.env.example` to `.env`, fill it in, `python3 olx_jobs_bot.py`.
 
-Бот работает, пока включён компьютер и запущен скрипт. Остановить: `stop.bat`.
-Файлы `.env` и `olx_bot.db` никому не передавай: в них токен, ключ и твои отклики. В git они не попадают.
+The bot works while the PC is on and the script is running. To stop it: `stop.bat`.
+Don't give `.env` and `olx_bot.db` to anyone: your token, key and applications are in there. They don't get into git.
 
-## Что умеет
+## What it does
 
-- Присылает только новые вакансии, без дублей и поднятых старых. Вышедшее, пока компьютер спал, придёт после пробуждения.
-- Две рассылки, можно включить обе сразу: **IT** и **другая работа**. Одна и та же вакансия дважды не придёт.
-- **Город** выбирается в главном меню, можно несколько. Он один на всё: обе рассылки, **Свежие вакансии** и **IT**. Везде приходят выбранные города + удалёнка со всей Польши.
-- **Настройки (IT)**: уровень (по умолчанию стажёр и Junior), сайты — OLX, Pracuj, RocketJobs, JustJoin, NoFluffJobs, Bulldogjob, theprotocol.
-  **Только аналитики** — бизнес- и системные аналитики. Эти же настройки у кнопки «IT».
-- **Настройки (другая работа)**: сайты OLX, Pracuj, RocketJobs (там нет e-commerce), уровень и категории — физическая, e-commerce, стройка, продавец, ресепшн, все (кроме IT).
-- **Уровень**: без опыта / стажировка, Junior, Middle, Senior. Можно несколько, ничего не выбрано — любой.
-- **Требования**: скрывать вакансии, где нужны права, опыт, sanepid, UDT, статус студента, свой авто. Действует на обе рассылки. При уровне Middle или Senior требование «Опыт» не учитывается.
-- **Только с телефоном**: действует на OLX в другой работе.
-- **Описание**: текст вакансии с переводом на русский.
-- **Объяснение**: коротко от Gemini, что за работа и стоит ли браться, плюс договор, оплата, график, район.
-  Ключ, «О себе» и промпт задаются в **Настройки → Gemini**, у каждого чата свои.
-  «О себе» — это опыт в IT: по нему оцениваются только IT-вакансии, на поиск он не влияет.
-- **Откликнулся / Интересно / Не интересно**: убирают вакансию из чата. Трекер откликов со статусами, заметками и напоминанием через 7 дней.
-- **Интересно** в меню: отложенные вакансии. Открываются целиком, оттуда же можно отметить отклик или убрать.
-- **История** за 30 дней, **Свежие вакансии**: 5 самых новых по категории другой работы.
-- **IT**: 5 свежих IT-вакансий прямо сейчас. Уже присланные не повторяются, отклики на IT видны отдельно в **Мои отклики → IT**.
+- Sends only new jobs, no duplicates and no bumped old ones. Whatever came out while the PC was asleep arrives once it wakes up.
+- Two feeds, you can run both: **IT** and **другая работа** (non-IT jobs). The same job never comes twice.
+- **City** is picked in the main menu, you can pick several. It's the same for everything: both feeds, **Свежие вакансии** and **IT**. You always get your cities + remote jobs from all over Poland.
+- **Настройки (IT)**: level (intern and Junior by default) and sites: OLX, Pracuj, RocketJobs, JustJoin, NoFluffJobs, Bulldogjob, theprotocol.
+  **Только аналитики** is business and system analysts only. The «IT» button uses the same settings.
+- **Настройки (другая работа)**: OLX, Pracuj and RocketJobs (no e-commerce there), level and categories: physical work, e-commerce, construction, sales, reception, everything (except IT).
+- **Уровень** (level): no experience / internship, Junior, Middle, Senior. Pick several, or none for any level.
+- **Требования** (requirements): hide jobs that ask for a driving licence, experience, sanepid, UDT, student status or your own car. Works for both feeds. With Middle or Senior the experience filter is ignored.
+- **Только с телефоном** (only with a phone number): for OLX in the non-IT feed.
+- **Описание**: the job text translated into Russian.
+- **Объяснение**: Gemini tells you in short what the job is and whether it's worth it, plus contract, pay, schedule and district.
+  The key, «О себе» (about you) and the prompt are in **Настройки → Gemini**, every chat has its own.
+  «О себе» is your IT experience: only IT jobs are judged by it, it doesn't affect the search.
+- **Откликнулся / Интересно / Не интересно** (applied / interesting / not interested): take the job out of the chat. Applications get statuses, notes and a reminder after 7 days.
+- **Интересно** in the menu: saved jobs. They open in full, and you can mark one as applied or remove it right there.
+- **История**: the last 30 days. **Свежие вакансии**: the 5 newest non-IT jobs in a category.
+- **IT**: 5 fresh IT jobs right now. Nothing you've already got. IT applications are kept separately in **Мои отклики → IT**.
+- **Настройки → Проверка сайтов**: checks whether a site still works, one site or all of them (**Полный скан**). You get the number of jobs and the status, nothing is sent or marked as seen.
+  A site changed and the bot can't read it: Gemini says what broke and suggests a diff. The bot never changes its own code. No Gemini key, no diagnosis, but the check still works.
+  A site didn't load (403, 429, timeout): you see the error as is.
 
-## Команды
+## Commands
 
 | | |
 |---|---|
-| `/settings` | меню |
-| `/my` | мои отклики |
-| `/junior` | 5 свежих вакансий в IT |
-| `/add ссылка название` | добавить отклик вручную |
-| `/status` | текущие настройки |
-| `/pause` | остановить обе рассылки |
-| `/resume` | меню с кнопками запуска |
+| `/settings` | menu |
+| `/my` | my applications |
+| `/junior` | 5 fresh IT jobs |
+| `/add link title` | add an application by hand |
+| `/status` | current settings |
+| `/pause` | stop both feeds |
+| `/resume` | menu with the start buttons |
 
-## Настройки .env
+## .env settings
 
-| | по умолчанию | |
+| | default | |
 |---|---|---|
-| `BOT_TOKEN` | — | токен от @BotFather |
-| `ALLOWED_USERS` | пусто = никому | Telegram ID тех, кому отвечает бот, через запятую |
-| `POLL_INTERVAL` | `120` | как часто проверять сайты, сек (не меньше 60) |
-| `MAX_PER_CYCLE` | `25` | максимум вакансий за одну проверку |
-| `DB_PATH` | `olx_bot.db` | файл базы |
-| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | модель Gemini |
+| `BOT_TOKEN` | — | token from @BotFather |
+| `ALLOWED_USERS` | empty = nobody | Telegram IDs the bot answers, separated by commas |
+| `OWNER_CHAT_ID` | the ID from `ALLOWED_USERS` if there's only one | who gets **Проверка сайтов** when the bot has several users |
+| `POLL_INTERVAL` | `120` | how often to check the sites, seconds (60 or more) |
+| `MAX_PER_CYCLE` | `25` | most jobs per check |
+| `DB_PATH` | `olx_bot.db` | database file |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Gemini model |
 
-Города и категории задаются в начале `olx_jobs_bot.py` (`CITIES`, `CATEGORIES`, `PRACUJ_CATEGORIES`, `ROCKET_MAIN`).
+Cities and categories are at the top of `olx_jobs_bot.py` (`CITIES`, `CATEGORIES`, `PRACUJ_CATEGORIES`, `ROCKET_MAIN`).
+
+Tests, no network needed: `cd Files`, then `python -m unittest discover tests`.
