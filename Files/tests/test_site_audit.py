@@ -1,5 +1,5 @@
 """
-Тесты окна «Проверка сайтов». Без сети, Telegram и настоящей базы.
+Тесты окна «Скан». Без сети, Telegram и настоящей базы.
 
 Запуск из папки Files: python -m unittest discover tests
 """
@@ -168,8 +168,9 @@ class AuditTest(unittest.TestCase):
 class Window(AuditTest):
     def test_settings_lead_to_window_with_every_site(self):
         self.press("set")
-        self.assertEqual(self.buttons()["Проверка сайтов"], "audit")
+        self.assertEqual(self.buttons()["Скан"], "audit")
         self.press("audit")
+        self.assertEqual(self.tg.windows[-1][0], "<b>Скан</b>")
         self.assertEqual(list(self.buttons()), [*b.SOURCES.values(), "Полный скан", "‹ Назад"])
         self.assertEqual(self.buttons()["‹ Назад"], "set")
         self.assertEqual(self.web.sites, [])
@@ -186,7 +187,7 @@ class Window(AuditTest):
 class Access(AuditTest):
     def test_only_owner_sees_and_runs_it(self):
         self.press("set", user=OTHER)
-        self.assertNotIn("Проверка сайтов", self.buttons())
+        self.assertNotIn("Скан", self.buttons())
         for data in ("audit", "audit:olx", "audit:all"):
             self.press(data, user=OTHER)
             self.assertEqual(self.tg.notes[-1], "Только для владельца")

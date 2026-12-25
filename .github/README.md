@@ -40,6 +40,6 @@ Something changed? Go there and send it again, the old text gets replaced. It go
 
 ## A site went quiet
 
-**Настройки → Проверка сайтов** checks one site or all of them and shows how many jobs the bot sees there. If a site changed and the bot can't read it anymore, Gemini says what broke and suggests a fix. The bot never changes its own code.
+**Настройки → Скан** checks one site or all of them and shows how many jobs the bot sees there. If a site changed and the bot can't read it anymore, Gemini says what broke and suggests a fix. The bot never changes its own code.
 
 What else it can do and how to run it without Windows: [here](/Files/README.md).

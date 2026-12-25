@@ -62,7 +62,7 @@ MAX_PER_CYCLE = int(os.environ.get("MAX_PER_CYCLE", "25"))         # макс. �
 DB_PATH = os.environ.get("DB_PATH", os.path.join(BASE_DIR, "olx_bot.db"))
 # Через запятую — Telegram ID пользователей, которым разрешено управлять ботом. Пусто = никому.
 ALLOWED_USERS = {u.strip() for u in os.environ.get("ALLOWED_USERS", "").split(",") if u.strip()}
-# ID того, кому доступна «Проверка сайтов», если в ALLOWED_USERS несколько человек
+# ID того, кому доступен «Скан», если в ALLOWED_USERS несколько человек
 OWNER_CHAT_ID = os.environ.get("OWNER_CHAT_ID", "").strip()
 # Модель для кнопки «Объяснение» и разбора сломанных сайтов
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
@@ -163,7 +163,7 @@ RETRY_PAUSE = 5                # сек перед повтором, если с
 BURST_PAUSE = 0.3              # сек между сообщениями поиска: пачку из 5 Telegram пропускает и без секунды
 MSG_DELETE_WINDOW = 47 * 3600  # Telegram удаляет сообщения не старше 48 ч
 MSG_MAX = 3900                 # знаков в одном сообщении: у Telegram предел 4096
-AUDIT_CITY = "warszawa"        # «Проверка сайтов»: самый большой город, ноль вакансий там — поломка
+AUDIT_CITY = "warszawa"        # «Скан»: самый большой город, ноль вакансий там — поломка
 AUDIT_PAUSE = 2                # сек между страницами проверки
 AUDIT_PART = 4500              # сколько знаков страницы отправлять в Gemini на разбор
 AI_PAUSE = 5                   # сек между разборами: бесплатно Gemini даёт около 15 запросов в минуту
@@ -1788,7 +1788,7 @@ def format_offer(offer):
 
 
 # --------------------------------------------------------------------------
-# Проверка сайтов вручную (окно в «Настройках»): загружаются ли они и разбираются ли
+# Проверка сайтов вручную (окно «Скан» в «Настройках»): загружаются ли они и разбираются ли
 # --------------------------------------------------------------------------
 
 AUDIT_PROMPT = """Ты помогаешь чинить Telegram-бота на Python: он собирает вакансии с сайтов, и один сайт перестал разбираться.
@@ -2034,21 +2034,21 @@ def is_owner(chat_id):
 
 
 def set_view(owner):
-    """Окно «Настройки». «Проверка сайтов» есть только у владельца."""
+    """Окно «Настройки». «Скан» есть только у владельца."""
     kb = [
         [{"text": "Настройки (IT)", "callback_data": "jset"}],
         [{"text": "Настройки (другая работа)", "callback_data": "gen"}],
         [{"text": "Gemini", "callback_data": "ai"}],
     ]
     if owner:
-        kb.append([{"text": "Проверка сайтов", "callback_data": "audit"}])
+        kb.append([{"text": "Скан", "callback_data": "audit"}])
     return "<b>Настройки</b>", kb + [BACK]
 
 
 def audit_view():
-    """Окно «Проверка сайтов»: кнопки из SOURCES, новый сайт появится сам."""
+    """Окно «Скан»: кнопки из SOURCES, новый сайт появится сам."""
     sites = [{"text": name, "callback_data": f"audit:{key}"} for key, name in SOURCES.items()]
-    return "<b>Проверка сайтов</b>", [
+    return "<b>Скан</b>", [
         *(sites[i:i + 2] for i in range(0, len(sites), 2)),
         [{"text": "Полный скан", "callback_data": "audit:all"}],
         [{"text": "‹ Назад", "callback_data": "set"}],
@@ -2392,7 +2392,7 @@ class Bot:
         # или ("ai", поле из AI_FIELDS, id окна)
         self.awaiting = {}
         self.denied = {}  # чужой пользователь -> когда ему ответили
-        self.auditing = False  # идёт «Проверка сайтов»
+        self.auditing = False  # идёт «Скан»
         self.ai_next = 0       # раньше этого времени Gemini о разборе не просим
 
     # ---- доступ ----
@@ -2819,7 +2819,7 @@ class Bot:
         else:
             self.say(chat_id, *ai_view(chat))
 
-    # ---- окно «Проверка сайтов» ----
+    # ---- окно «Скан» ----
     def on_audit(self, chat_id, message_id, site, answer):
         """site — ключ из SOURCES, all — полный скан, пусто — само окно."""
         if not is_owner(chat_id):
