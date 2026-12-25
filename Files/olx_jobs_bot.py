@@ -17,11 +17,13 @@ import gzip
 import html
 import http.client
 import inspect
+import ipaddress
 import json
 import logging
 import os
 import re
 import secrets
+import socket
 import sqlite3
 import sys
 import threading
@@ -2069,10 +2071,66 @@ def site_host(url):
     return host[4:] if host.startswith("www.") else host
 
 
+class LocalAddress(ValueError):
+    """Не OSError: иначе urllib завернёт её в свою ошибку."""
+
+
+def is_public(ip):
+    address = ipaddress.ip_address(ip.split("%")[0])
+    address = getattr(address, "ipv4_mapped", None) or address
+    return address.is_global and not address.is_multicast
+
+
+def connect_public(address, timeout=None, source_address=None):
+    """Страница или переадресация добавленного сайта может вести в локальную сеть. Проверяем тот адрес,
+    к которому подключаемся: за именем сайта его не спрятать."""
+    host, port = address
+    ips = list(dict.fromkeys(info[4][0] for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)))
+    if not all(map(is_public, ips)):
+        raise LocalAddress("адрес ведёт в локальную сеть")
+    error = OSError("нет адреса")
+    for ip in ips:
+        try:
+            return socket.create_connection((ip, port), timeout, source_address)
+        except OSError as e:
+            error = e
+    raise error
+
+
+class PublicHTTP(http.client.HTTPConnection):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._create_connection = connect_public
+
+
+class PublicHTTPS(http.client.HTTPSConnection):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._create_connection = connect_public
+
+
+class PublicHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(PublicHTTP, req)
+
+
+class PublicHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(PublicHTTPS, req)
+
+
+# Собираем сами: build_opener() добавил бы ftp:, file: и системный прокси, а он подключается без нас
+SITE_OPENER = urllib.request.OpenerDirector()
+for handler in (PublicHTTPHandler, PublicHTTPSHandler, urllib.request.HTTPRedirectHandler,
+                urllib.request.UnknownHandler, urllib.request.HTTPDefaultErrorHandler,
+                urllib.request.HTTPErrorProcessor):
+    SITE_OPENER.add_handler(handler())
+
+
 def fetch_page(url):
     """(текст, адрес после переадресаций). Называемся своим именем, а не браузером."""
     req = urllib.request.Request(url, headers={"User-Agent": f"{SITE_AGENT}/1.0 (personal Telegram bot)"})
-    with urllib.request.urlopen(req, timeout=30) as resp:
+    with SITE_OPENER.open(req, timeout=30) as resp:
         body, final, charset = resp.read(SITE_BYTES + 1), resp.geturl(), resp.headers.get_content_charset()
     if len(body) > SITE_BYTES:
         raise ValueError("страница слишком большая")
