@@ -189,6 +189,8 @@ class HistoryMenu(AuditTest):
         self.press("histmenu")
         self.assertEqual(self.tg.windows[-1][0], "<b>История</b>")
         self.assertEqual(list(self.buttons()), ["Интересно", "Мои отклики", "История парсера", "‹ Меню"])
+        self.assertEqual([[btn["text"] for btn in row] for row in self.tg.windows[-1][1]],
+                         [["Интересно"], ["Мои отклики", "История парсера"], ["‹ Меню"]])
         self.press("hist:0")
         self.assertEqual(self.buttons()["‹ История"], "histmenu")
 

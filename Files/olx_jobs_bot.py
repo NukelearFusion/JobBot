@@ -2031,8 +2031,8 @@ MYAPPS_VIEW = ("<b>Мои отклики</b>", [
 def hist_menu_view():
     """Окно «История»: сохранённое, отклики и история парсера."""
     return "<b>История</b>", [
-        [{"text": "Интересно", "callback_data": "likes:0"}, {"text": "Мои отклики", "callback_data": "myapps"}],
-        [{"text": "История парсера", "callback_data": "hist:0"}],
+        [{"text": "Интересно", "callback_data": "likes:0"}],
+        [{"text": "Мои отклики", "callback_data": "myapps"}, {"text": "История парсера", "callback_data": "hist:0"}],
         BACK,
     ]
 
