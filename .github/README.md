@@ -40,6 +40,8 @@ Something changed? Go there and send it again, the old text gets replaced. It go
 
 ## A site went quiet
 
+**Настройки (IT)** or **(другая работа)** → **Сайты → Добавить сайт** adds any site with an RSS or Atom feed: send a link, the bot finds the feed, follows robots.txt and checks it every 30 minutes. The feed doesn't say the city, so link to the section for yours, and read the site's terms first. If the site can't be added or stops working, you get the reason with a comment from Gemini. Like **Скан**, it's for the owner only.
+
 **Настройки → Скан** checks one site or all of them and shows how many jobs the bot sees there. If a site changed and the bot can't read it anymore, Gemini says what broke and suggests a fix. The bot never changes its own code.
 
 What else it can do and how to run it without Windows: [here](/Files/README.md).

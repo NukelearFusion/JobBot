@@ -42,6 +42,7 @@ Don't give `.env` and `olx_bot.db` to anyone: your token, key and applications a
 - **История** in the menu opens three things: **Интересно** (saved jobs, they open in full, and you can mark one as applied or remove it right there), **Мои отклики** (applications) and **История парсера** (jobs the bot sent, the last 30 days).
 - **Свежие вакансии**: the 5 newest non-IT jobs in a category.
 - **IT**: 5 fresh IT jobs right now. Nothing you've already got. IT applications are kept separately in **Мои отклики → IT**.
+- **Настройки (IT)** or **(другая работа)** → **Сайты → Добавить сайт** adds any site with an RSS or Atom feed: send a link, the bot finds the feed, follows robots.txt and checks it every 30 minutes. The feed doesn't say the city, so link to the section for yours, and read the site's terms first. If the site can't be added or stops working, you get the reason with a comment from Gemini. Like **Скан**, it's for the owner only.
 - **Настройки → Скан**: checks whether a site still works, one site or all of them (**Полный скан**). You get the status and how many jobs are on the first page for Warsaw (your cities and filters don't matter here). Nothing is sent or marked as seen.
   A site changed and the bot can't read it: Gemini says what broke and suggests a diff. The bot never changes its own code. No Gemini key, no diagnosis, but the check still works.
   A site didn't load (403, 429, timeout): you see the error as is.
